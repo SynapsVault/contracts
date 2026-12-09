@@ -20,7 +20,7 @@ sdk = "soroban-sdk 29.0.0"
 cli = "stellar-cli"
 
 [workspace.dependencies]
-soroban-sdk = { version = "29.0.0" }
+soroban-sdk = { version = "30.0.0" }
 
 [profile.release]
 opt-level = "z"
