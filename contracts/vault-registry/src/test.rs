@@ -27,13 +27,12 @@ fn resource_storage_ttl(env: &Env, contract: &soroban_sdk::Address, id: &String)
     env.as_contract(contract, || env.storage().persistent().get_ttl(&key))
 }
 
-fn setup<'a>() -> (Env, Address, VaultRegistryClient<'a>) {
+fn setup() -> (Env, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let contract_id = env.register(VaultRegistry, ());
-    let client = VaultRegistryClient::new(&env, &contract_id);
     let creator = Address::generate(&env);
-    (env, creator, client)
+    (env, creator, contract_id)
 }
 
 fn empty_tags(env: &Env) -> Vec<String> {
@@ -50,7 +49,8 @@ fn tags(env: &Env, items: &[&str]) -> Vec<String> {
 
 #[test]
 fn register_then_read() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "swcn98besxpp6t1u8e77fqz3");
     let metadata = String::from_str(&env, "ipfs://QmResourceMetadata");
 
@@ -69,7 +69,8 @@ fn register_then_read() {
 
 #[test]
 fn count_tracks_multiple_successful_registrations() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     assert_eq!(client.count(), 0);
 
     let ids = ["c1", "c2", "c3", "c4"];
@@ -101,7 +102,8 @@ fn count_tracks_multiple_successful_registrations() {
 
 #[test]
 fn duplicate_registration_fails() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "dup");
     let metadata = String::from_str(&env, "x");
     client.register(&creator, &id, &100i128, &metadata, &empty_tags(&env));
@@ -113,7 +115,8 @@ fn duplicate_registration_fails() {
 
 #[test]
 fn zero_or_negative_price_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "free");
     let metadata = String::from_str(&env, "x");
 
@@ -129,14 +132,16 @@ fn zero_or_negative_price_rejected() {
 
 #[test]
 fn get_missing_fails() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let res = client.try_get(&String::from_str(&env, "nope"));
     assert_eq!(res, Err(Ok(Error::NotFound)));
 }
 
 #[test]
 fn set_price_updates_value() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r1");
     client.register(
         &creator,
@@ -157,7 +162,8 @@ fn set_price_updates_value() {
 
 #[test]
 fn update_metadata_changes_pointer() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r2");
     client.register(
         &creator,
@@ -174,7 +180,8 @@ fn update_metadata_changes_pointer() {
 
 #[test]
 fn ownership_can_transfer() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r3");
     client.register(
         &creator,
@@ -192,7 +199,8 @@ fn ownership_can_transfer() {
 
 #[test]
 fn set_listed_toggles_listing_state() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r4");
     client.register(
         &creator,
@@ -216,7 +224,8 @@ fn set_listed_toggles_listing_state() {
 
 #[test]
 fn delist_convenience_method() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r5");
     client.register(
         &creator,
@@ -236,7 +245,8 @@ fn delist_convenience_method() {
 
 #[test]
 fn set_price_preserves_other_fields() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r7");
     let metadata = String::from_str(&env, "ipfs://QmPreserve");
     client.register(&creator, &id, &100i128, &metadata, &empty_tags(&env));
@@ -252,7 +262,8 @@ fn set_price_preserves_other_fields() {
 
 #[test]
 fn transfer_ownership_keeps_count_and_order() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let ids = ["a", "b"];
     for id in &ids {
         client.register(
@@ -278,7 +289,8 @@ fn transfer_ownership_keeps_count_and_order() {
 
 #[test]
 fn update_metadata_preserves_price_and_creator() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r8");
     let original_metadata = String::from_str(&env, "ipfs://QmOriginal");
     client.register(
@@ -300,7 +312,8 @@ fn update_metadata_preserves_price_and_creator() {
 
 #[test]
 fn get_owner_returns_creator() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "owner-test");
     client.register(
         &creator,
@@ -316,14 +329,16 @@ fn get_owner_returns_creator() {
 
 #[test]
 fn get_owner_missing_fails() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let res = client.try_get_owner(&String::from_str(&env, "nope"));
     assert_eq!(res, Err(Ok(Error::NotFound)));
 }
 
 #[test]
 fn get_owner_after_transfer() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "owner-xfer");
     client.register(
         &creator,
@@ -342,7 +357,8 @@ fn get_owner_after_transfer() {
 
 #[test]
 fn set_listed_requires_creator_auth() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "r6");
     client.register(
         &creator,
@@ -359,7 +375,8 @@ fn set_listed_requires_creator_auth() {
 
 #[test]
 fn set_listed_on_missing_resource_fails() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "missing");
 
     let res = client.try_set_listed(&id, &false);
@@ -368,14 +385,16 @@ fn set_listed_on_missing_resource_fails() {
 
 #[test]
 fn list_empty_returns_empty() {
-    let (_env, _creator, client) = setup();
+    let (_env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&_env, &contract_id);
     let page = client.list(&0u32, &20u32, &false, &None);
     assert_eq!(page.len(), 0);
 }
 
 #[test]
 fn list_returns_all_in_insertion_order() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let ids = ["a", "b", "c"];
     for id in &ids {
         client.register(
@@ -401,7 +420,8 @@ fn metadata_of_len(env: &Env, len: u32) -> String {
 
 #[test]
 fn register_accepts_metadata_at_max_length() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-max");
     let metadata = metadata_of_len(&env, MAX_METADATA_POINTER_LEN);
     client.register(&creator, &id, &100i128, &metadata, &empty_tags(&env));
@@ -410,7 +430,8 @@ fn register_accepts_metadata_at_max_length() {
 
 #[test]
 fn register_rejects_metadata_over_max_length() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-long");
     let metadata = metadata_of_len(&env, MAX_METADATA_POINTER_LEN + 1);
     assert_eq!(
@@ -422,7 +443,8 @@ fn register_rejects_metadata_over_max_length() {
 
 #[test]
 fn update_metadata_accepts_at_max_length() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-upd-ok");
     client.register(
         &creator,
@@ -438,7 +460,8 @@ fn update_metadata_accepts_at_max_length() {
 
 #[test]
 fn update_metadata_rejects_over_max_length() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-upd-bad");
     client.register(
         &creator,
@@ -469,7 +492,8 @@ fn register_n(env: &Env, creator: &Address, client: &VaultRegistryClient<'_>, id
 
 #[test]
 fn list_pagination_first_page() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     register_n(&env, &creator, &client, &["r0", "r1", "r2", "r3", "r4"]);
 
     let page = client.list(&0u32, &3u32, &false, &None);
@@ -480,7 +504,8 @@ fn list_pagination_first_page() {
 
 #[test]
 fn list_pagination_second_page() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     register_n(&env, &creator, &client, &["r0", "r1", "r2", "r3", "r4"]);
 
     let page = client.list(&3u32, &3u32, &false, &None);
@@ -491,7 +516,8 @@ fn list_pagination_second_page() {
 
 #[test]
 fn list_start_beyond_count_returns_empty() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     client.register(
         &creator,
         &String::from_str(&env, "x"),
@@ -506,7 +532,8 @@ fn list_start_beyond_count_returns_empty() {
 
 #[test]
 fn register_extends_resource_storage_ttl() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ttl-register");
     client.register(
         &creator,
@@ -523,7 +550,8 @@ fn register_extends_resource_storage_ttl() {
 
 #[test]
 fn set_price_reextends_resource_ttl() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ttl-price");
     client.register(
         &creator,
@@ -548,7 +576,8 @@ fn set_price_reextends_resource_ttl() {
 
 #[test]
 fn update_metadata_reextends_resource_ttl() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ttl-meta");
     client.register(
         &creator,
@@ -569,7 +598,8 @@ fn update_metadata_reextends_resource_ttl() {
 
 #[test]
 fn transfer_ownership_reextends_resource_ttl() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ttl-xfer");
     client.register(
         &creator,
@@ -592,7 +622,8 @@ fn transfer_ownership_reextends_resource_ttl() {
 
 #[test]
 fn list_limit_capped_at_20() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let ids = [
         "i00", "i01", "i02", "i03", "i04", "i05", "i06", "i07", "i08", "i09", "i10", "i11", "i12",
         "i13", "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24",
@@ -606,7 +637,8 @@ fn list_limit_capped_at_20() {
 
 #[test]
 fn register_with_tags_stores_labels() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tagged");
     let metadata = String::from_str(&env, "ipfs://QmTagged");
     let resource_tags = tags(&env, &["dataset", "research"]);
@@ -622,7 +654,8 @@ fn register_with_tags_stores_labels() {
 
 #[test]
 fn set_tags_updates_value_without_touching_metadata() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tag-update");
     let metadata = String::from_str(&env, "ipfs://QmKeepMeta");
     client.register(&creator, &id, &100i128, &metadata, &empty_tags(&env));
@@ -638,7 +671,8 @@ fn set_tags_updates_value_without_touching_metadata() {
 
 #[test]
 fn invalid_tag_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "bad-tag");
     let metadata = String::from_str(&env, "m");
     let empty = String::from_str(&env, "");
@@ -749,7 +783,8 @@ fn upgrade_with_valid_wasm_hash_succeeds() {
 
 #[test]
 fn entrypoint_behavior_regression_after_optimization() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "regression");
     let metadata = String::from_str(&env, "ipfs://QmRegression");
 
@@ -772,7 +807,8 @@ fn entrypoint_behavior_regression_after_optimization() {
 
 #[test]
 fn footprint_regression_register_and_read() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "footprint");
     let metadata = String::from_str(&env, "ipfs://QmFootprint");
 
@@ -795,13 +831,15 @@ fn footprint_regression_register_and_read() {
 
 #[test]
 fn version_returns_expected_string() {
-    let (_env, _creator, client) = setup();
+    let (_env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&_env, &contract_id);
     assert_eq!(client.version(), String::from_str(&_env, VERSION));
 }
 
 #[test]
 fn version_is_stable_across_calls() {
-    let (_env, _creator, client) = setup();
+    let (_env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&_env, &contract_id);
     let v1 = client.version();
     let v2 = client.version();
     assert_eq!(v1, v2);
@@ -809,7 +847,8 @@ fn version_is_stable_across_calls() {
 
 #[test]
 fn init_twice_is_rejected() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     client.init(&admin);
     assert_eq!(
@@ -821,7 +860,8 @@ fn init_twice_is_rejected() {
 
 #[test]
 fn upgrade_before_init_fails() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let wasm_hash = upload_upgrade_target(&env);
     assert_eq!(
         client.try_upgrade(&wasm_hash),
@@ -831,7 +871,8 @@ fn upgrade_before_init_fails() {
 
 #[test]
 fn version_check() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     client.init(&Address::generate(&env));
     assert_eq!(client.get_version(), String::from_str(&env, VERSION));
     assert!(client.is_compatible(&String::from_str(&env, VERSION)));
@@ -841,7 +882,8 @@ fn version_check() {
 
 #[test]
 fn too_many_or_too_long_tags_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tags");
     let m = String::from_str(&env, "m");
     let nine = tags(&env, &["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
@@ -862,7 +904,8 @@ fn too_many_or_too_long_tags_rejected() {
 
 #[test]
 fn mutations_require_creator_auth() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "auth");
     client.register(
         &creator,
@@ -890,7 +933,8 @@ fn mutations_require_creator_auth() {
 
 #[test]
 fn set_price_by_non_creator_is_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "steal");
     client.register(
         &creator,
@@ -918,7 +962,8 @@ fn set_price_by_non_creator_is_rejected() {
 /// regressions. Run with `cargo test -p vault-registry gas -- --nocapture`.
 #[test]
 fn gas_register_and_list_budget() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let ids = [
         "g00", "g01", "g02", "g03", "g04", "g05", "g06", "g07", "g08", "g09", "g10", "g11", "g12",
         "g13", "g14", "g15", "g16", "g17", "g18", "g19",
@@ -1137,7 +1182,8 @@ proptest! {
 /// new metadata pointer so that indexers do not need an extra ledger read.
 #[test]
 fn update_metadata_event_includes_new_pointer() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ev-meta");
     let old_meta = String::from_str(&env, "ipfs://QmOld");
     let new_meta = String::from_str(&env, "ipfs://QmNew");
@@ -1167,7 +1213,8 @@ fn update_metadata_event_includes_new_pointer() {
 /// (TTL is unchanged) and must not emit any event.
 #[test]
 fn set_listed_no_op_when_value_unchanged() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "noop-listed");
     client.register(
         &creator,
@@ -1202,7 +1249,8 @@ fn set_listed_no_op_when_value_unchanged() {
 /// Calling `set_listed` with a different value must still emit the event.
 #[test]
 fn set_listed_emits_event_when_value_changes() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "change-listed");
     client.register(
         &creator,
@@ -1235,7 +1283,8 @@ fn set_listed_emits_event_when_value_changes() {
 /// Versions with only one dot (no patch component) must return false.
 #[test]
 fn is_compatible_rejects_version_without_patch() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     // "0.1" has no patch — must not match "0.1.x"
     assert!(
         !client.is_compatible(&String::from_str(&env, "0.1")),
@@ -1250,7 +1299,8 @@ fn is_compatible_rejects_version_without_patch() {
 /// Completely malformed strings must return false.
 #[test]
 fn is_compatible_rejects_malformed_versions() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let bad = [
         "", "abc", ".", "..", "1", "1.", ".0.1", "0..1", "0.1.", "0.1.2.3",
     ];
@@ -1267,7 +1317,8 @@ fn is_compatible_rejects_malformed_versions() {
 /// still compatible (patch is not part of the compatibility check).
 #[test]
 fn is_compatible_accepts_different_patch() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     // VERSION is the compile-time crate version; craft a variant with a
     // different patch number to ensure patch is ignored.
     let compatible_alt = String::from_str(&env, "0.1.99");
@@ -1304,7 +1355,8 @@ fn is_compatible_accepts_different_patch() {
 /// 33+ bytes is rejected by the length guard.
 #[test]
 fn is_compatible_length_boundary() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     // 33-character version — must be rejected by the len > BUF_LEN guard.
     let long = "1".repeat(11) + "." + &"2".repeat(11) + "." + &"3".repeat(9); // 33 chars
     assert_eq!(long.len(), 33);
@@ -1328,7 +1380,8 @@ fn is_compatible_length_boundary() {
 /// and for non-numeric version strings.
 #[test]
 fn is_compatible_rejects_empty_and_non_numeric() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
 
     // Empty string must be rejected.
     assert!(
@@ -1353,7 +1406,8 @@ fn is_compatible_rejects_empty_and_non_numeric() {
 /// panicking or being silently truncated to a matching prefix.
 #[test]
 fn is_compatible_rejects_over_buffer_length() {
-    let (env, _creator, client) = setup();
+    let (env, _creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
 
     // A well-formed-looking string that is 33 bytes — one over the buffer.
     let over = "1.1.".to_string() + &"0".repeat(29); // 33 chars
@@ -1379,7 +1433,8 @@ fn is_compatible_rejects_over_buffer_length() {
 /// silently succeeding due to `has` being unreliable for archived entries.
 #[test]
 fn register_on_archived_id_is_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "archived");
     client.register(
         &creator,
@@ -1411,7 +1466,8 @@ fn register_on_archived_id_is_rejected() {
 /// Tags containing control bytes (0x00–0x1F) must be rejected.
 #[test]
 fn tag_with_control_byte_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "ctrl-tag");
     let m = String::from_str(&env, "m");
 
@@ -1449,7 +1505,8 @@ fn tag_with_control_byte_rejected() {
 /// A tag containing a space character (0x20) must be rejected.
 #[test]
 fn tag_with_space_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "space-tag");
     let m = String::from_str(&env, "m");
 
@@ -1466,7 +1523,8 @@ fn tag_with_space_rejected() {
 /// A tag containing the DEL byte (0x7F) must be rejected.
 #[test]
 fn tag_with_del_byte_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "del-tag");
     let m = String::from_str(&env, "m");
 
@@ -1483,7 +1541,8 @@ fn tag_with_del_byte_rejected() {
 /// A tag with non-ASCII bytes (>= 0x80) must be rejected.
 #[test]
 fn tag_with_non_ascii_byte_rejected() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "nonascii-tag");
     let m = String::from_str(&env, "m");
 
@@ -1501,7 +1560,8 @@ fn tag_with_non_ascii_byte_rejected() {
 /// Tags using only printable non-space ASCII (0x21–0x7E) must be accepted.
 #[test]
 fn tag_printable_ascii_accepted() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "good-tags");
     let m = String::from_str(&env, "m");
 
@@ -1518,7 +1578,8 @@ fn tag_printable_ascii_accepted() {
 /// bytes are still in the accepted alphabet.
 #[test]
 fn tag_normalisation_does_not_break_alphabet_check() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "norm-tag");
     let m = String::from_str(&env, "m");
 
@@ -1651,7 +1712,8 @@ fn xdr_resource_max_size_fixture() {
 /// bound.
 #[test]
 fn list_sparse_mixed_states() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     env.mock_all_auths();
     client.init(&admin);
@@ -1782,7 +1844,8 @@ fn list_sparse_mixed_states() {
 /// that were scanned but not collected.
 #[test]
 fn list_tag_filter_across_scan_boundary() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
 
     // Register 10 resources alternating tag "even" on positions 0,2,4,6,8
     // and no tag on positions 1,3,5,7,9.
@@ -1827,7 +1890,8 @@ fn list_tag_filter_across_scan_boundary() {
 /// fluctuations. Run with `--nocapture` to see the printed footprint numbers.
 #[test]
 fn gas_max_payload_full_page_budget() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
 
     // Build the maximum-payload tags: 8 tags, each 32 printable-ASCII bytes.
     let tag_strs: [&str; 8] = [
@@ -1923,7 +1987,8 @@ fn gas_max_payload_full_page_budget() {
 /// not write to storage (TTL unchanged) and must not emit any event.
 #[test]
 fn update_metadata_no_op_when_pointer_unchanged() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-noop");
     let meta = String::from_str(&env, "ipfs://QmSame");
 
@@ -1953,7 +2018,8 @@ fn update_metadata_no_op_when_pointer_unchanged() {
 /// A real metadata change must still emit exactly one event.
 #[test]
 fn update_metadata_emits_event_when_pointer_changes() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "meta-change");
     let old_meta = String::from_str(&env, "ipfs://QmOld");
     let new_meta = String::from_str(&env, "ipfs://QmNew");
@@ -1988,7 +2054,8 @@ fn update_metadata_emits_event_when_pointer_changes() {
 /// storage and must not emit any event.
 #[test]
 fn set_tags_no_op_when_tags_unchanged() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tags-noop");
     let initial_tags = tags(&env, &["alpha", "beta"]);
 
@@ -2022,7 +2089,8 @@ fn set_tags_no_op_when_tags_unchanged() {
 /// must also be a no-op.
 #[test]
 fn set_tags_no_op_when_case_equivalent_to_stored() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tags-case-noop");
 
     // Register with lowercase tags.
@@ -2056,7 +2124,8 @@ fn set_tags_no_op_when_case_equivalent_to_stored() {
 /// A real tag change must still emit exactly one event.
 #[test]
 fn set_tags_emits_event_when_tags_change() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "tags-change");
 
     client.register(
@@ -2096,7 +2165,8 @@ fn set_tags_emits_event_when_tags_change() {
 /// storage (TTL unchanged) and must not emit any event.
 #[test]
 fn set_price_no_op_when_price_unchanged() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "price-noop");
 
     client.register(
@@ -2128,7 +2198,8 @@ fn set_price_no_op_when_price_unchanged() {
 /// A real price change must still emit exactly one event.
 #[test]
 fn set_price_emits_event_when_price_changes() {
-    let (env, creator, client) = setup();
+    let (env, creator, contract_id) = setup();
+    let client = VaultRegistryClient::new(&env, &contract_id);
     let id = String::from_str(&env, "price-change");
 
     client.register(
