@@ -5,6 +5,7 @@
 //! Any third party can verify a buyer's access via `is_valid` without
 //! trusting the SynapsVault backend — the Stellar ledger is the source of truth.
 
+use common::require_admin as common_require_admin;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN,
     ContractExecutable, Env, String,
@@ -675,13 +676,19 @@ impl AccessLease {
 }
 
 impl AccessLease {
+    /// Admin authorization gate shared with the rest of the SynapsVault
+    /// contracts (issue #319).
+    ///
+    /// Loads the admin from instance storage (returning [`Error::NotInitialised`]
+    /// if absent), delegates the `require_auth()` check to the shared
+    /// [`common::require_admin`] helper, then bumps the instance TTL.
     fn require_admin(env: &Env) -> Result<(), Error> {
         let admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialised)?;
-        admin.require_auth();
+        common_require_admin(&admin);
         env.storage().instance().extend_ttl(BUMP_THRESH, BUMP);
         Ok(())
     }

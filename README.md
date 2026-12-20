@@ -75,9 +75,9 @@ Recurring 30-day subscription plans. Publishers define plans; the backend subscr
 | `set_admin(new_admin)` | Admin | Rotate admin |
 | `create_plan(publisher, plan_id, price_per_cycle)` | Publisher | Define a plan (ids are unique) |
 | `get_plan(plan_id)` | None | Read a plan |
-| `deactivate_plan(plan_id)` | Publisher | Close plan to new subs |
-| `subscribe(plan_id, subscriber)` | Admin | Start subscription |
-| `renew(plan_id, subscriber)` | Admin | Add one billing cycle |
+| `set_plan_active(plan_id, false)` | Publisher | Close plan to new subs |
+| `subscribe(plan_id, subscriber, payment_reference)` | Admin | Start subscription with a [payment reference](docs/CONTRACTS.md#subscription-payment-references) |
+| `renew(plan_id, subscriber, payment_reference)` | Admin | Add one billing cycle with a [payment reference](docs/CONTRACTS.md#subscription-payment-references) |
 | `cancel(plan_id, subscriber)` | Subscriber | Self-cancel (access runs to period end) |
 | `is_active(plan_id, subscriber)` | None | Check active status |
 | `get_subscription(plan_id, subscriber)` | None | Full sub struct |

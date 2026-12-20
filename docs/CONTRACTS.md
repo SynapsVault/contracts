@@ -762,6 +762,31 @@ budget; callers with more than 50 pairs should paginate.
 
 #### `revoke_leases` (fixes #217)
 
+
+`lease_status` returns a `LeaseStatus` enum with three variants:
+
+| Variant | Meaning | `remaining_ledgers` |
+|---|---|---|
+| `Missing` | No record exists (never granted or revoked) | — |
+| `Active(remaining)` | Lease is live; `remaining = expires_at - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `expires_at ≤ ledger.sequence()` | 0 |
+
+`Active` and `Expired` both extend the persistent-entry TTL, matching
+`is_valid` and `get_lease`. `lease_status` is permissionless.
+
+**Expiry boundary:** a lease with `expires_at == ledger.sequence()` returns
+`Expired`, not `Active` — consistent with the exclusive-boundary rule.
+
+#### `check_leases` (fixes #216)
+
+`check_leases` accepts a `Vec<(resource_id, buyer)>` of up
+to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<LeaseStatus>` that is
+index-aligned with the input. Missing entries return `Missing` rather than an
+error. The cap keeps every call within the per-transaction ledger-entry
+budget; callers with more than 50 pairs should paginate.
+
+#### `revoke_leases` (fixes #217)
+
 `revoke_leases` accepts a `Vec<(resource_id, buyer)>` of up
 to `MAX_BATCH_SIZE` (50) pairs and revokes each. Missing entries are silently
 skipped (no error, no event). Duplicate pairs are also silently handled: the
@@ -916,6 +941,7 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 | `create_plan(publisher, plan_id, price_per_cycle)` | `publisher` | `()` — cycle length is fixed at `CYCLE` (30 days) | `InvalidPlanId`, `InvalidPrice`, `PlanExists` |
 | `set_plan_active(plan_id, active)` | Publisher | `()` — no-op if the flag is unchanged (#226) | `PlanNotFound` |
 | `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed`, `Overflow` |
+| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed` |
 | `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `SubNotFound`, `Overflow` |
 | `cancel(plan_id, subscriber)` | Subscriber | `()` — idempotent; sets `cancelled` flag, record retained | `SubNotFound` |
 | `is_active(plan_id, subscriber)` | — | `bool` — pure read, no TTL extension | — |
@@ -999,6 +1025,47 @@ record is retained, a subscription cancelled after its paid window has
 elapsed still exists and reports `SubStatus::Expired` (not `Missing`). The
 contract's `cancel` body is `sub.cancelled = true; Self::save_sub(...)` — no
 `remove`.
+- `subscribe` rejects a plan that is inactive and a subscriber that already has
+  a subscription for the plan. The new window is `now + CYCLE` (or extends the
+  carried-over end if re-subscribing a cancelled-but-active record). Requires
+  a `payment_reference`.
+- `renew` extends the subscription by `CYCLE` from `max(current_period_end, now)`.
+  Requires a `payment_reference`. While active, the new expiry is
+  `current_period_end + CYCLE`; after a lapse, `now + CYCLE`. `cancelled` is
+  cleared and `total_renewals` incremented.
+- `cancel` marks the subscription `cancelled` and leaves the record in place —
+  the record is **never deleted**. Access continues until `current_period_end`.
+  Calling `cancel` a second time is a no-op (idempotent, #229). Because the
+  record is retained, a subscription cancelled after its paid window has
+  elapsed still exists and reports `SubStatus::Expired` (not `Missing`). The
+  contract's `cancel` body is `sub.cancelled = true; Self::save_sub(...)` — no
+  `remove`.
+- `create_plan` rejects a zero price, zero period, and empty/>64 bytes plan ID.
+
+#### Subscription payment references
+
+- `payment_reference` is an opaque, non-sensitive token of 1–64 ASCII bytes
+  using only `[A-Za-z0-9_-]`. It is case-sensitive and publicly visible on
+  chain; never include PII, account identifiers, or secrets. Use a fresh
+  reference for each payment attempt. Indexers correlate it with
+  `(plan_id, subscriber)`.
+- `subscribe` rejects a plan that is inactive and a subscriber that already has
+  a subscription for the plan. The new window is `now + period_ledgers`.
+  Requires a `payment_reference`.
+- `renew` extends the subscription by `period_ledgers` from `max(expires_at, now)`.
+  Requires a `payment_reference`.
+  - While the subscription is still active (`expires_at > now`) the new expiry is
+    `expires_at + period_ledgers`, so renewals stack without losing paid time.
+  - After a lapse (`expires_at <= now`) the new expiry is `now + period_ledgers`,
+    i.e. the window restarts from the current ledger.
+  - **Gap is unbounded.** There is no cap on how long a subscription may sit
+    expired before a renewal: a renewal after any gap (days, months, years)
+    restarts a full `period_ledgers` window from `now`. This is intentional —
+    the contract does not attempt to charge or back-fill for the lapsed period,
+    and no retroactive access is granted. Callers that need to enforce a maximum
+    grace window must do so off-contract before invoking `renew`.
+  - Zero / overflowing extensions are rejected (`InvalidPeriod`).
+- `cancel` marks the subscription `cancelled`. Access continues until `current_period_end`. Calling `cancel` a second time is a no-op (idempotent).
 
 #### `sub_status`
 
@@ -1038,6 +1105,17 @@ index-aligned with the input. Missing entries return `Missing` rather than an
 error. An empty batch is rejected with `SubNotFound`; an oversized batch is
 rejected with `BatchTooLarge`. Both checks happen before any storage read.
 Callers with more than 50 pairs should paginate.
+| `Missing` | No record exists (never subscribed, or cancelled after expiry) | — |
+| `Active(remaining)` | Subscription is live; `remaining = current_period_end - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `current_period_end ≤ ledger.sequence()` | 0 |
+
+A cancelled-but-active subscription (`cancelled` flag set but period not yet elapsed) returns `Active` — the subscriber still has access until `current_period_end`. The persistent-entry TTL is extended when a record is found, matching `is_active` and `get_subscription`.
+
+**Expiry boundary:** `current_period_end == ledger.sequence()` returns `Expired`, not `Active` — consistent with the exclusive-boundary rule.
+
+#### `check_subscriptions`
+
+`check_subscriptions` accepts a `Vec<(plan_id, subscriber)>` of up to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<SubStatus>` that is index-aligned with the input. Missing entries return `Missing` rather than an error. An empty batch is rejected with `SubNotFound`; an oversized batch is rejected with `BatchTooLarge`. Both checks happen before any storage read. Callers with more than 50 pairs should paginate.
 
 ### Storage
 
