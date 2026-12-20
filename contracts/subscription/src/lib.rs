@@ -108,13 +108,16 @@ pub struct Subscription {
 /// Mirrors `LeaseStatus` in `access-lease` with the vocabulary appropriate for
 /// subscriptions:
 ///
-/// - `Missing`  — no record exists for this `(plan_id, subscriber)` pair
-///   (never subscribed, or subscription was cancelled and the record deleted).
+/// - `Missing` — no record exists for this `(plan_id, subscriber)` pair
+///   (never subscribed).
 /// - `Active(remaining)` — the subscription is live; `remaining` is the number
 ///   of ledgers until `current_period_end` (`current_period_end -
 ///   ledger.sequence()`). The subscription may be cancelled (`cancelled = true`)
 ///   but the paid window has not yet elapsed.
-/// - `Expired`  — a record exists but `current_period_end ≤ ledger.sequence()`.
+/// - `Expired` — a record exists but `current_period_end ≤ ledger.sequence()`.
+///   This includes a record whose `cancelled` flag was set after expiry:
+///   `cancel` never deletes the record, so a cancelled-after-expiry
+///   subscription still returns `Expired` (not `Missing`).
 ///
 /// **Expiry boundary:** a subscription with `current_period_end ==
 /// ledger.sequence()` returns `Expired`, not `Active` — consistent with the
@@ -122,11 +125,13 @@ pub struct Subscription {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubStatus {
-    /// No subscription record for this pair.
+    /// No subscription record for this pair (never subscribed).
     Missing,
     /// Subscription is live; value is ledgers remaining until period end.
     Active(u32),
-    /// Record exists but the paid period has elapsed.
+    /// Record exists but the paid period has elapsed. Includes a record that
+    /// was cancelled after expiry — `cancel` sets the `cancelled` flag and
+    /// leaves the record in place, so it remains `Expired`, not `Missing`.
     Expired,
 }
 
@@ -276,6 +281,18 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Create a recurring subscription plan.
+    ///
+    /// Takes three arguments — `publisher`, `plan_id`, `price_per_cycle`. The
+    /// billing cycle length is fixed by the contract at [`CYCLE`] (30 days); it
+    /// is not a caller-supplied parameter. The plan starts `active = true`; the
+    /// publisher can toggle it with [`set_plan_active`](Self::set_plan_active).
+    ///
+    /// # Errors
+    /// - [`Error::InvalidPlanId`] if `plan_id` is empty or exceeds
+    ///   [`MAX_PLAN_ID_LEN`] bytes.
+    /// - [`Error::InvalidPrice`] if `price_per_cycle <= 0`.
+    /// - [`Error::PlanExists`] if a plan with this `plan_id` already exists.
     pub fn create_plan(
         env: Env,
         publisher: Address,
@@ -312,6 +329,10 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Activate or deactivate a plan. Only the plan's publisher may call this.
+    ///
+    /// No-op if the flag already matches the requested value (#226) — no
+    /// storage write and no event are emitted in that case.
     pub fn set_plan_active(env: Env, plan_id: String, active: bool) -> Result<(), Error> {
         let key = DataKey::Plan(plan_id.clone());
         let mut plan: Plan = env
@@ -425,6 +446,17 @@ impl SubscriptionManager {
         Ok(sub)
     }
 
+    /// Cancel the subscriber's enrolment in a plan.
+    ///
+    /// Sets the `cancelled` flag on the stored `Subscription` and leaves the
+    /// record in place — **the record is never deleted**. Access continues
+    /// until `current_period_end` regardless of the flag. Calling `cancel` a
+    /// second time is a no-op (idempotent, #229).
+    ///
+    /// Because the record is retained, a subscription that is cancelled
+    /// **after** its paid window has already elapsed still exists on-chain;
+    /// its [`SubStatus`] is therefore `Expired`, not `Missing`. `Missing`
+    /// strictly means "no record was ever created for this pair".
     pub fn cancel(env: Env, plan_id: String, subscriber: Address) -> Result<(), Error> {
         subscriber.require_auth();
         let key = DataKey::Sub(plan_id.clone(), subscriber.clone());
@@ -447,6 +479,20 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Whether the `(plan_id, subscriber)` pair has a currently-valid
+    /// subscription window.
+    ///
+    /// Reads `DataKey::Sub` and returns `sub.current_period_end >
+    /// ledger.sequence()`. **Does not request a TTL extension** on the
+    /// subscription entry — this is a pure read. Use
+    /// [`sub_status`](Self::sub_status) or
+    /// [`get_subscription`](Self::get_subscription) when you also want the
+    /// persistent entry's TTL refreshed.
+    ///
+    /// Returns `false` if no record exists or if the period has elapsed
+    /// (`current_period_end <= ledger.sequence()`). A cancelled-but-active
+    /// subscription returns `true` until `current_period_end` because the paid
+    /// window is still open.
     pub fn is_active(env: Env, plan_id: String, subscriber: Address) -> bool {
         let key = DataKey::Sub(plan_id, subscriber);
         match env.storage().persistent().get::<_, Subscription>(&key) {
@@ -455,6 +501,16 @@ impl SubscriptionManager {
         }
     }
 
+    /// Fetch the stored subscription record for a pair.
+    ///
+    /// Returns the record even if it has expired or been cancelled (the record
+    /// is never deleted by `cancel`). Requests a TTL extension on the
+    /// persistent subscription entry — use this or [`sub_status`](Self::sub_status)
+    /// when you want the TTL refreshed; [`is_active`](Self::is_active) does not
+    /// extend it.
+    ///
+    /// # Errors
+    /// - [`Error::SubNotFound`] if no record exists for the pair.
     pub fn get_subscription(
         env: Env,
         plan_id: String,
@@ -474,16 +530,21 @@ impl SubscriptionManager {
 
     /// Return the [`SubStatus`] for a single `(plan_id, subscriber)` pair.
     ///
-    /// - `SubStatus::Missing`  — no record exists (never subscribed, or cancelled
-    ///   and the period has ended and the record was deleted).
+    /// - `SubStatus::Missing` — no record exists for this pair (never
+    ///   subscribed).
     /// - `SubStatus::Active(remaining)` — the paid window is still open;
     ///   `remaining = current_period_end - ledger.sequence()`. The subscription
     ///   may be marked cancelled but the period has not yet elapsed.
-    /// - `SubStatus::Expired`  — a record exists but
-    ///   `current_period_end ≤ ledger.sequence()`.
+    /// - `SubStatus::Expired` — a record exists but
+    ///   `current_period_end ≤ ledger.sequence()`. This includes a record
+    ///   whose `cancelled` flag was set **after** expiry: `cancel` sets the
+    ///   flag and leaves the record in place, so a cancelled-after-expiry
+    ///   subscription remains `Expired` (not `Missing`).
     ///
     /// When a record is found (Active or Expired) the persistent-entry TTL is
-    /// extended, matching the behaviour of `is_active` and `get_subscription`.
+    /// extended, matching the behaviour of `get_subscription`. This method
+    /// **does** request a TTL extension; [`is_active`](Self::is_active) does
+    /// not.
     ///
     /// **Expiry boundary:** `current_period_end == ledger.sequence()` returns
     /// `Expired` — consistent with the exclusive boundary rule.
@@ -716,6 +777,35 @@ mod tests {
         assert_eq!(results.get_unchecked(1), SubStatus::Expired);
         assert_eq!(results.get_unchecked(2), SubStatus::Expired);
         assert_eq!(results.get_unchecked(3), SubStatus::Missing);
+    }
+
+    // ── issue #329: cancelled after expiry stays Expired, not Missing ─────
+
+    /// A subscription that is cancelled *after* its paid window has elapsed
+    /// keeps its record (`cancel` sets the flag but does not delete), so
+    /// `sub_status` returns `Expired` — never `Missing`.
+    #[test]
+    fn cancelled_after_expiry_remains_expired_not_missing() {
+        let (env, id, _admin, plan_id) = setup();
+        let client = SubscriptionManagerClient::new(&env, &id);
+        let payref = String::from_str(&env, "ref");
+        let addr = Address::generate(&env);
+
+        // Subscribe at ledger 1000, then advance past CYCLE.
+        env.ledger().set_sequence_number(1000);
+        client.subscribe(&plan_id, &addr, &payref);
+        env.ledger().set_sequence_number(1000 + CYCLE + 1);
+
+        // Cancel the (already expired) subscription.
+        client.cancel(&plan_id, &addr);
+
+        // The record was retained, so the status is Expired, not Missing.
+        assert_eq!(client.sub_status(&plan_id, &addr), SubStatus::Expired);
+        // And get_subscription still returns the record (does not error).
+        let sub = client.get_subscription(&plan_id, &addr);
+        assert!(sub.cancelled);
+        // is_active is false (period elapsed).
+        assert!(!client.is_active(&plan_id, &addr));
     }
 
     // ── check_subscriptions: size cap ──────────────────────────────────────

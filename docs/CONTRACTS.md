@@ -36,7 +36,7 @@ storage or error codes must update this file in the same pull request.
 |---|---|
 | **Admin** | Initialise-time owner. Upgrades contracts, rotates itself, grants/extends/revokes leases, subscribes/renews subscribers. |
 | **Creator** (`vault-registry`) | Registers resources and is the only one able to mutate them; may transfer ownership. |
-| **Publisher** (`subscription`) | Creates and deactivates their own plans. |
+| **Publisher** (`subscription`) | Creates plans and toggles their active flag via `create_plan` / `set_plan_active`. |
 | **Buyer / Subscriber** | Holds leases/subscriptions; a subscriber can cancel their own subscription. |
 | **Anyone** | All read-only entrypoints (`get`, `list`, `is_valid`, `is_active`, …) are permissionless. |
 
@@ -60,7 +60,7 @@ callers — lives in [`SECURITY_AUDIT.md` § 2](../SECURITY_AUDIT.md#2-access-co
 | `access-lease::set_admin` / `propose_admin` / `accept_admin` / `cancel_admin_proposal` | Current admin (or pending admin for `accept_admin`) |
 | `access-lease::upgrade` / `migrate` | Admin |
 | `subscription::subscribe` / `renew` | Admin |
-| `subscription::create_plan` / `deactivate_plan` / `transfer_plan` | Publisher |
+| `subscription::create_plan` / `set_plan_active` | Publisher |
 | `subscription::cancel` | Subscriber |
 | `subscription::set_admin` / `upgrade` / `migrate` | Admin |
 | `*::init` | None — see [SV-12](../SECURITY_AUDIT.md#1-findings) |
@@ -892,7 +892,7 @@ pub struct Subscription {
 
 /// Returned by sub_status and check_subscriptions.
 pub enum SubStatus {
-    Missing,       // no record for this pair
+    Missing,       // no record for this pair (never subscribed)
     Active(u32),   // live; value is ledgers until current_period_end
     Expired,       // record exists but current_period_end <= ledger.sequence()
 }
@@ -912,17 +912,15 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 | `init(admin)` | — (one-time) | `()` | `AlreadyInitialised` |
 | `admin()` | — | `Address` | `NotInitialised` |
 | `set_admin(new_admin)` | Admin | `()` | `NotInitialised`, `SameAdmin` |
-| `create_plan(publisher, id, price, period_ledgers)` | `publisher` | `()` | `InvalidPrice`, `InvalidPeriod`, `AlreadyExists`, `InvalidPlanId` |
-| `set_plan_price(id, new_price)` | Publisher | `()` | `InvalidPrice`, `NotFound` |
-| `set_plan_active(id, active)` | Publisher | `()` | `NotFound` |
-| `transfer_plan(id, new_publisher)` | Publisher | `()` | `NotFound` |
-| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `NotFound`, `PlanInactive`, `AlreadySubscribed` |
-| `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `NotFound`, `PlanInactive`, `NotSubscribed` |
-| `cancel(plan_id, subscriber)` | Subscriber | `()` | `NotSubscribed` |
-| `is_active(plan_id, subscriber)` | — | `bool` | — |
-| `get_subscription(plan_id, subscriber)` | — | `Subscription` (even if expired) | `NotSubscribed` |
-| `get_plan(id)` | — | `Plan` | `NotFound` |
-| `sub_status(plan_id, subscriber)` | — | `SubStatus` — `Missing`, `Active(remaining)`, or `Expired` | — |
+| `create_plan(publisher, plan_id, price_per_cycle)` | `publisher` | `()` — cycle length is fixed at `CYCLE` (30 days) | `InvalidPlanId`, `InvalidPrice`, `PlanExists` |
+| `set_plan_active(plan_id, active)` | Publisher | `()` — no-op if the flag is unchanged (#226) | `PlanNotFound` |
+| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed` |
+| `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `SubNotFound`, `Overflow` |
+| `cancel(plan_id, subscriber)` | Subscriber | `()` — idempotent; sets `cancelled` flag, record retained | `SubNotFound` |
+| `is_active(plan_id, subscriber)` | — | `bool` — pure read, no TTL extension | — |
+| `get_subscription(plan_id, subscriber)` | — | `Subscription` (even if expired/cancelled; TTL extended) | `SubNotFound` |
+| `get_plan(plan_id)` | — | `Plan` (no TTL extension) | `PlanNotFound` |
+| `sub_status(plan_id, subscriber)` | — | `SubStatus` — `Missing`, `Active(remaining)`, or `Expired` (TTL extended) | — |
 | `check_subscriptions(queries)` | — | `Vec<SubStatus>` — index-aligned with input | `SubNotFound` (empty batch), `BatchTooLarge` (> `MAX_BATCH_SIZE`) |
 | `get_version()` | — | `String` | — |
 | `is_compatible()` | — | `bool` — stored version == compiled | — |
@@ -931,6 +929,30 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 
 ### Semantics
 
+- `create_plan` takes three arguments — `publisher`, `plan_id`,
+  `price_per_cycle`. The billing cycle is fixed by the contract at `CYCLE`
+  (30 days, `30 * 17_280` ledgers); there is no `period_ledgers` parameter and
+  no period validation. Errors: `InvalidPlanId` (empty or > 64-byte plan id),
+  `InvalidPrice` (`price_per_cycle <= 0`), `PlanExists` (plan id already
+  registered).
+- `set_plan_active` toggles the `active` flag. No-op if the flag already
+  matches (#226) — no storage write, no event. Only the plan's publisher may
+  call it.
+- `subscribe` rejects a plan that is inactive and a subscriber that already has
+  a subscription for the plan. The new window is `now + CYCLE` (or extends the
+  carried-over end if re-subscribing a cancelled-but-active record). Requires
+  a `payment_reference`.
+- `renew` extends the subscription by `CYCLE` from `max(current_period_end, now)`.
+  Requires a `payment_reference`. While active, the new expiry is
+  `current_period_end + CYCLE`; after a lapse, `now + CYCLE`. `cancelled` is
+  cleared and `total_renewals` incremented.
+- `cancel` marks the subscription `cancelled` and leaves the record in place —
+  the record is **never deleted**. Access continues until `current_period_end`.
+  Calling `cancel` a second time is a no-op (idempotent, #229). Because the
+  record is retained, a subscription cancelled after its paid window has
+  elapsed still exists and reports `SubStatus::Expired` (not `Missing`). The
+  contract's `cancel` body is `sub.cancelled = true; Self::save_sub(...)` — no
+  `remove`.
 - `create_plan` rejects a zero price, zero period, and empty/>64 bytes plan ID.
 
 #### Subscription payment references
@@ -964,6 +986,38 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 
 | Variant | Meaning | `remaining` |
 |---|---|---|
+| `Missing` | No record exists for this pair (never subscribed) | — |
+| `Active(remaining)` | Subscription is live; `remaining = current_period_end - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `current_period_end ≤ ledger.sequence()`. Includes a record whose `cancelled` flag was set after expiry, because `cancel` does not delete the record. | 0 |
+
+A cancelled-but-active subscription (`cancelled` flag set but period not yet
+elapsed) returns `Active` — the subscriber still has access until
+`current_period_end`. A cancelled-after-expiry subscription returns
+`Expired`, because the record was retained. `sub_status` extends the
+persistent-entry TTL when a record is found — same as `get_subscription`.
+`is_active` does **not** extend the TTL (see below).
+
+**Expiry boundary:** `current_period_end == ledger.sequence()` returns
+`Expired`, not `Active` — consistent with the exclusive-boundary rule.
+
+#### `is_active` and TTL
+
+`is_active` does **not** request a TTL extension. It reads `DataKey::Sub`
+and returns `current_period_end > ledger.sequence()`; it does not call
+`extend_ttl`. `get_subscription` and `sub_status` (and each per-pair entry
+in `check_subscriptions`) do request a TTL extension when a record is
+found. Use `get_subscription` or `sub_status` when you also want the
+persistent entry's TTL refreshed; use `is_active` for a pure-read boolean
+that does not write a footprint entry.
+
+#### `check_subscriptions`
+
+`check_subscriptions` accepts a `Vec<(plan_id, subscriber)>` of up to
+`MAX_BATCH_SIZE` (50) queries and returns a `Vec<SubStatus>` that is
+index-aligned with the input. Missing entries return `Missing` rather than an
+error. An empty batch is rejected with `SubNotFound`; an oversized batch is
+rejected with `BatchTooLarge`. Both checks happen before any storage read.
+Callers with more than 50 pairs should paginate.
 | `Missing` | No record exists (never subscribed, or cancelled after expiry) | — |
 | `Active(remaining)` | Subscription is live; `remaining = current_period_end - ledger.sequence()` | > 0 |
 | `Expired` | Record exists but `current_period_end ≤ ledger.sequence()` | 0 |
