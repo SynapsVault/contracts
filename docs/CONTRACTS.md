@@ -762,6 +762,31 @@ budget; callers with more than 50 pairs should paginate.
 
 #### `revoke_leases` (fixes #217)
 
+
+`lease_status` returns a `LeaseStatus` enum with three variants:
+
+| Variant | Meaning | `remaining_ledgers` |
+|---|---|---|
+| `Missing` | No record exists (never granted or revoked) | — |
+| `Active(remaining)` | Lease is live; `remaining = expires_at - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `expires_at ≤ ledger.sequence()` | 0 |
+
+`Active` and `Expired` both extend the persistent-entry TTL, matching
+`is_valid` and `get_lease`. `lease_status` is permissionless.
+
+**Expiry boundary:** a lease with `expires_at == ledger.sequence()` returns
+`Expired`, not `Active` — consistent with the exclusive-boundary rule.
+
+#### `check_leases` (fixes #216)
+
+`check_leases` accepts a `Vec<(resource_id, buyer)>` of up
+to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<LeaseStatus>` that is
+index-aligned with the input. Missing entries return `Missing` rather than an
+error. The cap keeps every call within the per-transaction ledger-entry
+budget; callers with more than 50 pairs should paginate.
+
+#### `revoke_leases` (fixes #217)
+
 `revoke_leases` accepts a `Vec<(resource_id, buyer)>` of up
 to `MAX_BATCH_SIZE` (50) pairs and revokes each. Missing entries are silently
 skipped (no error, no event). Duplicate pairs are also silently handled: the
@@ -904,6 +929,7 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 |---|---|
 | `MAX_PLAN_ID_LEN` | 64 bytes |
 | `MAX_BATCH_SIZE` | 50 |
+| `CYCLE` | `30 * 17_280` ledgers (≈ 30 days) — fixed by the contract, not caller-supplied |
 
 ### Functions
 
@@ -914,6 +940,7 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 | `set_admin(new_admin)` | Admin | `()` | `NotInitialised`, `SameAdmin` |
 | `create_plan(publisher, plan_id, price_per_cycle)` | `publisher` | `()` — cycle length is fixed at `CYCLE` (30 days) | `InvalidPlanId`, `InvalidPrice`, `PlanExists` |
 | `set_plan_active(plan_id, active)` | Publisher | `()` — no-op if the flag is unchanged (#226) | `PlanNotFound` |
+| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed`, `Overflow` |
 | `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed` |
 | `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `SubNotFound`, `Overflow` |
 | `cancel(plan_id, subscriber)` | Subscriber | `()` — idempotent; sets `cancelled` flag, record retained | `SubNotFound` |
@@ -938,6 +965,66 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 - `set_plan_active` toggles the `active` flag. No-op if the flag already
   matches (#226) — no storage write, no event. Only the plan's publisher may
   call it.
+
+#### `subscribe` guard and re-subscribe window
+
+- Rejects with `PlanInactive` if the plan is inactive.
+- Rejects with `AlreadySubbed` only when an existing record exists **and**
+  is not cancelled **and** its paid window is still open
+  (`!existing.cancelled && existing.current_period_end > now`). An existing
+  cancelled record, or an existing expired record
+  (`current_period_end <= now`), is **not** rejected — the caller can
+  re-subscribe.
+- The new end ledger is `base + CYCLE` where `base` is
+  `existing.current_period_end.max(now)` when a record exists, or `now` when
+  none exists. So a cancelled-but-still-paid record carries its remaining
+  paid time over into the new cycle, while an expired record restarts from
+  `now`. Overflow of `base + CYCLE` returns `Overflow`.
+- Requires a `payment_reference`.
+
+Re-subscribe examples (fixed `CYCLE` = 30 days):
+
+| Scenario | Existing record | `base` | New `current_period_end` |
+|---|---|---|---|
+| Fresh subscribe at ledger 1000 | none | `now` = 1000 | `1000 + CYCLE` |
+| Cancelled-but-paid: existing `current_period_end` = 2000, `now` = 1500 | `cancelled = true`, paid window still open | `max(2000, 1500)` = 2000 | `2000 + CYCLE` (carries paid time over) |
+| Expired: existing `current_period_end` = 800, `now` = 1500 | `current_period_end <= now` | `max(800, 1500)` = 1500 | `1500 + CYCLE` (restarts from `now`) |
+
+#### `renew` arithmetic
+
+- Requires an existing record (`SubNotFound` otherwise) and an active plan
+  (`PlanNotFound` if the plan id is unknown).
+- Computes `base = current_period_end.max(now)` and sets
+  `current_period_end = base + CYCLE` — the added amount is the contract's
+  fixed `CYCLE`, not a caller-supplied or plan-specific period.
+- Overflow of `base + CYCLE` returns `Overflow` (discriminant 11).
+- Clears `cancelled` and increments `total_renewals` (`saturating_add(1)`).
+- Requires a `payment_reference`.
+
+Renewal examples (fixed `CYCLE` = 30 days):
+
+| Scenario | `now` | Existing `current_period_end` | `base` | New `current_period_end` |
+|---|---|---|---|---|
+| Active renewal | 1500 | 2000 | `max(2000, 1500)` = 2000 | `2000 + CYCLE` |
+| Renewal after lapse | 5000 | 2000 | `max(2000, 5000)` = 5000 | `5000 + CYCLE` |
+| Boundary (`now == current_period_end`) | 2000 | 2000 | `max(2000, 2000)` = 2000 | `2000 + CYCLE` |
+
+Renewals stack without losing paid time while active; after a lapse the
+window restarts from `now`. **The gap is unbounded:** there is no cap on how
+long a subscription may sit expired before a renewal — a renewal after any
+gap restarts a full `CYCLE` window from `now`, and no retroactive access is
+granted. Callers that need a maximum grace window must enforce it
+off-contract before invoking `renew`.
+
+#### `cancel`
+
+`cancel` marks the subscription `cancelled` and leaves the record in place —
+the record is **never deleted**. Access continues until `current_period_end`.
+Calling `cancel` a second time is a no-op (idempotent, #229). Because the
+record is retained, a subscription cancelled after its paid window has
+elapsed still exists and reports `SubStatus::Expired` (not `Missing`). The
+contract's `cancel` body is `sub.cancelled = true; Self::save_sub(...)` — no
+`remove`.
 - `subscribe` rejects a plan that is inactive and a subscriber that already has
   a subscription for the plan. The new window is `now + CYCLE` (or extends the
   carried-over end if re-subscribing a cancelled-but-active record). Requires
@@ -1059,18 +1146,18 @@ for how they compare with the other contracts.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `PlanNotFound` | No plan with `id`. |
-| 3 | `PlanInactive` | Plan is deactivated. |
-| 4 | `AlreadySubbed` | Subscriber already has a subscription for the plan. |
-| 5 | `SubNotFound` | No subscription for the pair. |
-| 6 | `Cancelled` | Subscription is already cancelled. |
-| 7 | `InvalidPrice` | Price ≤ 0. |
+| 2 | `PlanNotFound` | No plan with `plan_id`. Returned by `get_plan`, `set_plan_active`, `subscribe`, and `renew`. |
+| 3 | `PlanInactive` | Plan is deactivated. Returned by `subscribe`. |
+| 4 | `AlreadySubbed` | A live subscription already exists for the `(plan_id, subscriber)` pair. Returned by `subscribe` when an existing record is not cancelled and `current_period_end > ledger.sequence()`. |
+| 5 | `SubNotFound` | No subscription record for the pair. Returned by `renew`, `cancel`, and `get_subscription`; also returned by `check_subscriptions` for an empty batch. |
+| 6 | `Cancelled` | Subscription is already cancelled. Reserved — `cancel` is idempotent (#229) and returns `Ok(())` on an already-cancelled subscription rather than this code. |
+| 7 | `InvalidPrice` | `price_per_cycle <= 0`. Returned by `create_plan`. |
 | 8 | `NotInitialised` | Admin-only call before `init`. |
 | 9 | `AlreadyInitialised` | `init` called twice. |
-| 10 | `PlanExists` | Plan ID already registered. |
-| 11 | `Overflow` | Reserved error discriminant for overflow. |
-| 12 | `InvalidPlanId` | `plan_id` is empty or > 64 bytes. |
-| 13 | `SameAdmin` | The new admin address is the same as the current admin address. |
+| 10 | `PlanExists` | A plan with this `plan_id` already exists. Returned by `create_plan`. |
+| 11 | `Overflow` | Adding `CYCLE` to the starting ledger would overflow `u32`. Returned by `subscribe` and `renew` when computing the new `current_period_end`. |
+| 12 | `InvalidPlanId` | `plan_id` is empty or > 64 bytes (`MAX_PLAN_ID_LEN`). Returned by `create_plan`. |
+| 13 | `SameAdmin` | The new admin address is the same as the current admin address. Returned by `set_admin`. |
 | 14 | `BatchTooLarge` | `check_subscriptions` received more than `MAX_BATCH_SIZE` (50) pairs. |
 
 ### Compatibility with existing deployments
