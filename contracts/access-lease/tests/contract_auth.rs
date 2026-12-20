@@ -11,21 +11,22 @@ use soroban_sdk::{
     Address, Env, IntoVal, String,
 };
 
-fn setup<'a>() -> (Env, AccessLeaseClient<'a>, Address) {
+fn setup() -> (Env, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let id = env.register(AccessLease, ());
     let client = AccessLeaseClient::new(&env, &id);
     let admin = Address::generate(&env);
     client.init(&admin);
-    (env, client, admin)
+    (env, id, admin)
 }
 
 // ── grant_lease auth ─────────────────────────────────────────────────────────
 
 #[test]
 fn grant_lease_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
     client.grant_lease(&rid, &buyer, &100u32);
@@ -34,7 +35,8 @@ fn grant_lease_requires_admin() {
 
 #[test]
 fn grant_lease_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
@@ -54,7 +56,8 @@ fn grant_lease_non_admin_rejected() {
 
 #[test]
 fn extend_lease_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
     client.grant_lease(&rid, &buyer, &100u32);
@@ -64,7 +67,8 @@ fn extend_lease_requires_admin() {
 
 #[test]
 fn extend_lease_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
@@ -85,7 +89,8 @@ fn extend_lease_non_admin_rejected() {
 
 #[test]
 fn revoke_lease_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
     client.grant_lease(&rid, &buyer, &100u32);
@@ -95,7 +100,8 @@ fn revoke_lease_requires_admin() {
 
 #[test]
 fn revoke_lease_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let buyer = Address::generate(&env);
     let rid = String::from_str(&env, "r");
@@ -116,7 +122,8 @@ fn revoke_lease_non_admin_rejected() {
 
 #[test]
 fn propose_admin_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let candidate = Address::generate(&env);
     client.propose_admin(&candidate);
     assert_eq!(env.auths()[0].0, admin);
@@ -124,7 +131,8 @@ fn propose_admin_requires_admin() {
 
 #[test]
 fn propose_admin_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let candidate = Address::generate(&env);
     env.mock_auths(&[MockAuth {
@@ -143,7 +151,8 @@ fn propose_admin_non_admin_rejected() {
 
 #[test]
 fn accept_admin_requires_pending_admin_signature() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let b = Address::generate(&env);
     client.propose_admin(&b);
     client.accept_admin(&b);
@@ -153,7 +162,8 @@ fn accept_admin_requires_pending_admin_signature() {
 
 #[test]
 fn accept_admin_wrong_signer_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let b = Address::generate(&env);
     let impostor = Address::generate(&env);
     client.propose_admin(&b);
@@ -175,7 +185,8 @@ fn accept_admin_wrong_signer_rejected() {
 
 #[test]
 fn cancel_admin_proposal_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let candidate = Address::generate(&env);
     client.propose_admin(&candidate);
     client.cancel_admin_proposal();
@@ -184,7 +195,8 @@ fn cancel_admin_proposal_requires_admin() {
 
 #[test]
 fn cancel_admin_proposal_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let candidate = Address::generate(&env);
     client.propose_admin(&candidate);
@@ -204,7 +216,8 @@ fn cancel_admin_proposal_non_admin_rejected() {
 
 #[test]
 fn set_admin_requires_admin() {
-    let (env, client, admin) = setup();
+    let (env, id, admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let new_admin = Address::generate(&env);
     client.set_admin(&new_admin);
     assert_eq!(env.auths()[0].0, admin);
@@ -212,7 +225,8 @@ fn set_admin_requires_admin() {
 
 #[test]
 fn set_admin_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let new_admin = Address::generate(&env);
     env.mock_auths(&[MockAuth {
@@ -231,7 +245,8 @@ fn set_admin_non_admin_rejected() {
 
 #[test]
 fn upgrade_non_admin_rejected() {
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let mallory = Address::generate(&env);
     let hash = soroban_sdk::BytesN::from_array(&env, &[1; 32]);
     env.mock_auths(&[MockAuth {
@@ -251,7 +266,8 @@ fn upgrade_non_admin_rejected() {
 #[test]
 fn accept_admin_on_last_valid_ledger_succeeds() {
     use access_lease::ADMIN_PROPOSAL_TTL_LEDGERS;
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let b = Address::generate(&env);
     let now = env.ledger().sequence();
     client.propose_admin(&b);
@@ -265,7 +281,8 @@ fn accept_admin_on_last_valid_ledger_succeeds() {
 #[test]
 fn accept_admin_one_ledger_after_deadline_fails() {
     use access_lease::ADMIN_PROPOSAL_TTL_LEDGERS;
-    let (env, client, _admin) = setup();
+    let (env, id, _admin) = setup();
+    let client = AccessLeaseClient::new(&env, &id);
     let b = Address::generate(&env);
     let now = env.ledger().sequence();
     client.propose_admin(&b);
