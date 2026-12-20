@@ -36,7 +36,7 @@ storage or error codes must update this file in the same pull request.
 |---|---|
 | **Admin** | Initialise-time owner. Upgrades contracts, rotates itself, grants/extends/revokes leases, subscribes/renews subscribers. |
 | **Creator** (`vault-registry`) | Registers resources and is the only one able to mutate them; may transfer ownership. |
-| **Publisher** (`subscription`) | Creates and deactivates their own plans. |
+| **Publisher** (`subscription`) | Creates plans and toggles their active flag via `create_plan` / `set_plan_active`. |
 | **Buyer / Subscriber** | Holds leases/subscriptions; a subscriber can cancel their own subscription. |
 | **Anyone** | All read-only entrypoints (`get`, `list`, `is_valid`, `is_active`, …) are permissionless. |
 
@@ -60,7 +60,7 @@ callers — lives in [`SECURITY_AUDIT.md` § 2](../SECURITY_AUDIT.md#2-access-co
 | `access-lease::set_admin` / `propose_admin` / `accept_admin` / `cancel_admin_proposal` | Current admin (or pending admin for `accept_admin`) |
 | `access-lease::upgrade` / `migrate` | Admin |
 | `subscription::subscribe` / `renew` | Admin |
-| `subscription::create_plan` / `deactivate_plan` / `transfer_plan` | Publisher |
+| `subscription::create_plan` / `set_plan_active` | Publisher |
 | `subscription::cancel` | Subscriber |
 | `subscription::set_admin` / `upgrade` / `migrate` | Admin |
 | `*::init` | None — see [SV-12](../SECURITY_AUDIT.md#1-findings) |
@@ -96,8 +96,26 @@ How to use them:
 
 - **vault-registry** — call it off-chain with the version your client, SDK or
   indexer was built for (for example the version recorded in
-  `deployed/contract-ids.env`). It does not look at storage, does not depend
-  on `init`, and is unaffected by `upgrade`/`migrate`.
+  `deployed/contract-ids.env`). The rule is **storage-independent**: it does
+  not read the stored `Version` slot, does not depend on `init`, and does not
+  change when `migrate` runs. However, it **does follow the running code** —
+  `is_compatible` compares the supplied string against the running WASM's
+  compile-time `VERSION`, so an upgrade that ships a new `major.minor` changes
+  what the function accepts.
+
+  *Major/minor upgrade example:* suppose the running registry is `0.2.1` and a
+  client was built against `0.2.0`. Before any upgrade,
+  `is_compatible("0.2.0")` returns `true` (same `0.2` prefix). The admin then
+  ships an upgrade whose new WASM is compiled at `0.3.0` and runs `migrate`.
+  From the next invocation onwards the running code's compile-time version is
+  `0.3.0`, so `is_compatible("0.2.0")` now returns `false` and
+  `is_compatible("0.3.0")` returns `true`. A patch-only upgrade (for example
+  `0.2.1 → 0.2.2`) leaves the `major.minor` prefix unchanged, so
+  `is_compatible("0.2.0")` keeps returning `true` — the effect on
+  `is_compatible` is driven entirely by whether the compiled `major.minor`
+  changed, not by storage. Because the rule is storage-independent, `migrate`
+  has no effect on `vault-registry::is_compatible`; what matters is the
+  version the new WASM was compiled with.
 - **access-lease / subscription** — call it after a deployment or upgrade to
   detect a stale deployment. It returns `false` right after `upgrade` (the
   stored version is not updated by `upgrade`) until the admin runs `migrate`,
@@ -105,7 +123,10 @@ How to use them:
 
 Because the rules differ, a patch-only upgrade makes `access-lease` and
 `subscription` report `false` until `migrate` runs, while `vault-registry`
-keeps accepting clients on the same `major.minor`.
+keeps accepting clients on the same `major.minor` (a patch-only upgrade does
+not change the compiled `major.minor`). A major/minor upgrade changes what
+`vault-registry::is_compatible` accepts as soon as the new WASM is live,
+independent of `migrate`.
 
 ### Error code numbering
 
@@ -275,13 +296,13 @@ pub struct Resource {
 
 **Tag character alphabet (fixes #195):** every byte of each tag must be a
 printable non-space ASCII character in the range `0x21` (`!`) through `0x7E`
-(`~`). Control bytes (0x00–0x1F) and whitespace (0x20, space) and DEL (0x7F)
-are rejected. Non-ASCII bytes (≥ 0x80) are also rejected. Uppercase letters
+(`~`). Control bytes (`0x00`–`0x1F`) and whitespace (`0x20`, space) and DEL (`0x7F`)
+are rejected. Non-ASCII bytes (≥ `0x80`) are also rejected. Uppercase letters
 are accepted on input and normalised to lowercase before storage, so the
 effective stored alphabet is `[a-z0-9!"#$%&'()*+,\-./:;<=>?@[\\\]^_{|}~]`.
 Any tag byte outside this range causes `InvalidTag`.
 
-### Metadata pointer validation (fixes #203)
+#### Metadata pointer validation (fixes #203)
 
 The `metadata` field on a `Resource` is an opaque byte string of 1–512 bytes.
 The contract enforces only two on-chain rules:
@@ -294,7 +315,7 @@ URI syntax, content-hash format, and reachability are **not** validated
 on-chain. The backend is responsible for supplying well-formed pointers before
 calling `register` or `update_metadata`.
 
-**Supported pointer formats (examples):**
+Supported pointer formats (examples):
 
 | Format | Example value |
 |---|---|
@@ -305,7 +326,7 @@ calling `register` or `update_metadata`.
 | SHA-256 hex digest | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
 | Compact JSON anchor | `{"cid":"bafybe…","sha256":"e3b0c4…"}` |
 
-**What is validated off-chain (backend responsibility):**
+What is validated **off-chain** (backend responsibility):
 
 - URI scheme and syntax (e.g. `ipfs://` or `https://`).
 - Content-hash format and length (e.g. CIDv1 must be a valid multibase string).
@@ -313,14 +334,14 @@ calling `register` or `update_metadata`.
 - Maximum length of 512 bytes is also a good client-side guard before submitting
   the transaction.
 
-**Invalid frontend inputs that will be rejected on-chain:**
+Invalid frontend inputs that will be **rejected on-chain**:
 
 | Input | Error |
 |---|---|
 | `""` (empty string) | `MetadataEmpty` |
 | A string of 513 or more bytes | `MetadataTooLong` |
 
-**Invalid frontend inputs that pass on-chain but should be caught off-chain:**
+Invalid frontend inputs that **pass on-chain** but should be caught off-chain:
 
 | Input | Why it passes on-chain | Recommended off-chain check |
 |---|---|---|
@@ -328,7 +349,7 @@ calling `register` or `update_metadata`.
 | `"ipfs://BAFYBE…"` (uppercase CID) | Byte length is fine | Normalise to lowercase CID |
 | `"https://example.com/"` (no content hash) | Byte length is fine | Require a content-addressable pointer |
 
-### Identifier namespace and normalisation (fixes #204)
+#### Identifier namespace and normalisation (fixes #204)
 
 Resource IDs are opaque byte strings of 1–64 bytes. The contract enforces only
 two rules on-chain:
@@ -337,8 +358,8 @@ two rules on-chain:
 2. **Length ≤ 64 bytes** — an ID longer than `MAX_RESOURCE_ID_LEN` is rejected
    with `InvalidResourceId`.
 
-**There is no case-folding, whitespace trimming, or publisher-namespace prefix
-applied by the contract.** IDs are stored and keyed exactly as supplied by the
+There is **no** case-folding, whitespace trimming, or publisher-namespace prefix
+applied by the contract. IDs are stored and keyed exactly as supplied by the
 caller.
 
 **Canonical identifier rules (backend and client policy):**
@@ -347,20 +368,20 @@ The backend enforces the following conventions before submitting an ID
 on-chain. Clients, SDKs, and indexers must apply the same rules when
 constructing or comparing IDs:
 
-1. **Lowercase only.** Use only lowercase ASCII letters (`a-z`), digits
-   (`0-9`), hyphens (`-`), underscores (`_`), and forward slashes (`/`).
-   Mixed-case IDs are accepted by the contract but will not collide with their
-   lowercase equivalents — `"MyVault"` and `"myvault"` are distinct keys.
-2. **No leading, trailing, or consecutive whitespace.** The contract does not
-   strip whitespace; `"my vault"` and `"myvault"` are different IDs.
-3. **Publisher namespace prefix.** IDs are namespaced by publisher using a
-   `/`-separated prefix: `<publisher-slug>/<resource-slug>` (e.g.
-   `acme-corp/quarterly-report-2024`). This convention is enforced by the
-   backend, not the contract, but indexers and clients must respect it when
-   displaying or searching resources.
-4. **Immutability.** An ID is set at registration and can never be changed.
-   The only way to change an ID is to retire the old resource and register a
-   new one.
+- **Lowercase only.** Use only lowercase ASCII letters (`a-z`), digits
+  (`0-9`), hyphens (`-`), underscores (`_`), and forward slashes (`/`).
+  Mixed-case IDs are accepted by the contract but will not collide with their
+  lowercase equivalents — `"MyVault"` and `"myvault"` are distinct keys.
+- **No leading, trailing, or consecutive whitespace.** The contract does not
+  strip whitespace; `"my vault"` and `"myvault"` are different IDs.
+- **Publisher namespace prefix.** IDs are namespaced by publisher using a
+  `/`-separated prefix: `<publisher-slug>/<resource-slug>` (e.g.
+  `acme-corp/quarterly-report-2024`). This convention is enforced by the
+  backend, not the contract, but indexers and clients must respect it when
+  displaying or searching resources.
+- **Immutability.** An ID is set at registration and can never be changed.
+  The only way to change an ID is to retire the old resource and register a
+  new one.
 
 **Collision behaviour:**
 
@@ -369,7 +390,7 @@ case or whitespace are stored as separate entries (`AlreadyRegistered` checks
 byte-exact equality). The backend prevents such collisions by normalising
 before calling `register`.
 
-**Round-trip examples:**
+Round-trip examples:
 
 | Backend input | On-chain key | Notes |
 |---|---|---|
@@ -387,7 +408,7 @@ before calling `register`.
 | `init(admin)` | — (one-time) | `()` | `AlreadyInitialised` |
 | `admin()` | — | `Address` | `NotInitialised` |
 | `upgrade(new_wasm_hash)` | Admin | `()` | `NotInitialised` |
-| `migrate()` | Admin | `()` — refreshes the stored version after `upgrade` | `NotInitialised` |
+| `migrate()` | Admin | `()` — refreshes the stored version after upgrade | `NotInitialised` |
 | `register(creator, id, price, metadata, tags)` | `creator` | `()` | `InvalidResourceId`, `InvalidPrice`, `MetadataTooLong`, `MetadataEmpty`, `InvalidTag`, `AlreadyRegistered` |
 | `set_price(id, new_price)` | Creator | `()` — no-op if price is unchanged (#201) | `InvalidResourceId`, `NotFound`, `InvalidPrice` |
 | `update_metadata(id, metadata)` | Creator | `()` — no-op if pointer is unchanged (#199) | `InvalidResourceId`, `NotFound`, `MetadataEmpty`, `MetadataTooLong` |
@@ -399,6 +420,7 @@ before calling `register`.
 | `delist(id)` | Creator | `()` | `InvalidResourceId`, `NotFound`, `ResourceRetired` |
 | `retire_resource(id)` | Admin | `()` | `NotInitialised`, `InvalidResourceId`, `NotFound`, `ResourceRetired` |
 | `list(start, limit, only_listed, tag)` | — | `Vec<Resource>` | — (limit capped at 20; scan window capped at `limit*2 + 20` slots) |
+| `list_ids(start, limit)` | — | `Vec<String>` — resource ids only, in insertion order | — (limit capped at 20; missing index entries skipped) |
 | `get(id)` | — | `Resource` | `NotFound` |
 | `exists(id)` | — | `bool` | — |
 | `get_owner(id)` | — | `Address` | `NotFound` |
@@ -407,7 +429,8 @@ before calling `register`.
 | `get_version()` | — | `String` (version stored at `init`) | — |
 | `is_compatible(version)` | — | `bool` — major.minor matches | — |
 
-The registry itself works without `init`; the admin is only needed for `upgrade` and `migrate`. See [Upgrades and migration](#upgrades-and-migration).
+The registry itself works without `init`; the admin is only needed for `upgrade`
+and `migrate`. See [Upgrades and migration](#upgrades-and-migration).
 
 ### Ownership transfer (two-step)
 
@@ -437,6 +460,31 @@ This keeps every call O(constant) in gas regardless of registry size: at most
 `20 * 2 + 20 = 60` index reads per call. If the registry is sparse in the
 requested range, advance `start` and paginate to retrieve more results.
 
+### `list_ids` pagination and result type
+
+`list_ids(start, limit)` is the lightweight companion to `list`: instead of
+loading full `Resource` values (each carrying up to 512 bytes of metadata), it
+returns only the resource ids as a `Vec<String>` in insertion order. This
+drastically reduces read bandwidth and compute fees on large registries.
+
+- **Signature:** `pub fn list_ids(env: Env, start: u32, limit: u32) -> Vec<String>`
+- **Result type:** `Vec<String>` — resource id strings only, no metadata, no
+  tags, no price.
+- **Pagination:** `start` is the insertion index to begin reading from;
+  `limit` is the maximum number of ids to return and is capped at
+  `MAX_PAGE_SIZE` (20), so `list_ids(0, 1000)` returns at most 20 ids.
+- **Scan window:** the loop runs while `i < Count` and the result has fewer
+  than `page_size` entries; it reads `DataKey::Index(i)` directly and skips
+  missing index entries (for example index slots whose resource was archived
+  by the ledger TTL policy) without consuming a result slot.
+- **No filtering:** unlike `list`, `list_ids` does not accept `only_listed` or
+  `tag` filters — it returns ids for every resource found in the requested
+  index range. Callers that need filtering should fetch the ids and then call
+  `get(id)` for each.
+- **Usage pattern:** fetch a page of ids with `list_ids`, then call `get(id)`
+  only for the ids of interest. This two-step pattern avoids transferring full
+  `Resource` records for entries the caller may not need.
+
 ### Storage
 
 | Key | Storage | Value | TTL |
@@ -451,19 +499,19 @@ requested range, advance `start` and paginate to retrieve more results.
 `get` and `get_owner` share the `load` path, which extends the resource TTL
 when it falls below the threshold; mutation entrypoints using `load` do the
 same. Discovery reads `list`, `list_ids`, and `exists` access storage directly
-and do not extend `Resource(id)` TTL.
+and do **not** extend `Resource(id)` TTL.
 
 ### XDR compatibility and layout stability
 
 The `Resource` struct is serialised to XDR by the Soroban host and stored in
-persistent ledger entries under `DataKey::Resource(id)`. **Any change to the
+persistent ledger entries under `DataKey::Resource(id)`. Any change to the
 struct layout — adding, removing or reordering fields, or changing a field's
-type — makes existing stored entries unreadable** and causes calls that read
+type — makes existing stored entries unreadable and causes calls that read
 them to trap.
 
-**Current layout (as of the `retired` field addition):**
+Current layout (as of the `retired` field addition):
 
-```
+```text
 Resource {
   id:       String          (field 0)
   creator:  Address         (field 1)
@@ -517,9 +565,9 @@ no-op behaviour (unchanged from before).
 
 **Retirement vs delisting (#202):** retirement and delisting are distinct
 signals. `delist` / `set_listed(id, false)` emit `("delist", id)` and are
-reversible (the creator can re-list). `retire_resource` emits `("retire", id)`
-and is permanent (the resource cannot be re-listed or mutated). Discovery
-clients and indexers **must** subscribe to both events:
+**reversible** (the creator can re-list). `retire_resource` emits `("retire", id)`
+and is **permanent** (the resource cannot be re-listed or mutated). Discovery
+clients and indexers must subscribe to **both** events:
 
 - `("delist", id)` — resource temporarily removed from discovery; may return.
 - `("retire", id)` — resource permanently removed from discovery; will not return.
@@ -537,7 +585,7 @@ for how they compare with the other contracts.
 | 2 | `NotFound` | No resource with `id`. |
 | 3 | `InvalidPrice` | Price ≤ 0. |
 | 4 | `MetadataTooLong` | Metadata > 512 bytes. |
-| 5 | `InvalidTag` | > 8 tags, or a tag is empty / > 32 bytes / contains a byte outside the accepted printable-ASCII alphabet (`0x21–0x7E`; control bytes, whitespace and non-ASCII bytes are rejected) / duplicate. |
+| 5 | `InvalidTag` | > 8 tags, or a tag is empty / > 32 bytes / contains a byte outside the accepted printable-ASCII alphabet (`0x21`–`0x7E`; control bytes, whitespace and non-ASCII bytes are rejected) / duplicate. |
 | 6 | `NotAdmin` | Reserved. |
 | 7 | `NotInitialised` | Admin-only call before `init`. |
 | 8 | `AlreadyInitialised` | `init` called twice. |
@@ -623,7 +671,7 @@ A pending admin proposal is accepted while `ledger.sequence() <= deadline`; afte
 | `get_version()` | — | `String` | — |
 | `is_compatible()` | — | `bool` — stored version == compiled | — |
 | `upgrade(new_wasm_hash)` | Admin | `()` | `NotInitialised` |
-| `migrate()` | Admin | `()` — refreshes the stored version after `upgrade` | `NotInitialised` |
+| `migrate()` | Admin | `()` — refreshes the stored version after upgrade | `NotInitialised` |
 
 ### Semantics
 
@@ -634,13 +682,13 @@ A pending admin proposal is accepted while `ledger.sequence() <= deadline`; afte
   that callers can always trace the first issuance date. `expires_at` and
   `duration_ledgers` are always set from the new call.
 
-  *Expire-then-regrant example:*
+  Expire-then-regrant example:
 
   | Ledger | Action | `granted_at` | `expires_at` |
   |---|---|---|---|
   | 1000 | `grant_lease(res, buyer, 500)` | 1000 | 1500 |
   | 1500 | lease expired | — | — |
-  | 2000 | `grant_lease(res, buyer, 300)` | **1000** (preserved) | 2300 |
+  | 2000 | `grant_lease(res, buyer, 300)` | 1000 (preserved) | 2300 |
 
   The original `granted_at = 1000` is kept across the re-grant at ledger 2000.
 
@@ -662,7 +710,7 @@ A pending admin proposal is accepted while `ledger.sequence() <= deadline`; afte
   permissionless `pending_admin_proposal()` read so clients can display the
   expiry time.
 
-#### PendingAdmin storage layout change (migration note)
+#### `PendingAdmin` storage layout change (migration note)
 
 The `PendingAdmin` instance-storage entry previously held a bare `Address`.
 It now holds a `PendingAdminProposal { pending_admin: Address, deadline: u32 }`.
@@ -670,7 +718,7 @@ It now holds a `PendingAdminProposal { pending_admin: Address, deadline: u32 }`.
 **Impact on existing deployments:** if a deployment has an outstanding pending
 admin proposal stored as a bare `Address` before this upgrade, `accept_admin`
 and `cancel_admin_proposal` will fail to decode the old entry and trap.
-**Migration procedure:**
+Migration procedure:
 
 1. Before upgrading, use only methods present in the old interface. If the
    nominee can authorize the change, complete the proposal with
@@ -688,33 +736,38 @@ fallback: it removes `PendingAdmin` without decoding it before writing the new
 admin. Verify the recovery address carefully because this bypasses the
 two-step rotation flow.
 
-- **`lease_status` (fixes #215)** returns a `LeaseStatus` enum with three
-  variants:
+#### `lease_status` (fixes #215)
 
-  | Variant | Meaning | `remaining_ledgers` |
-  |---|---|---|
-  | `Missing` | No record exists (never granted or revoked) | — |
-  | `Active(remaining)` | Lease is live; `remaining = expires_at - ledger.sequence()` | > 0 |
-  | `Expired` | Record exists but `expires_at ≤ ledger.sequence()` | 0 |
+`lease_status` returns a `LeaseStatus` enum with three variants:
 
-  `Active` and `Expired` both extend the persistent-entry TTL, matching
-  `is_valid` and `get_lease`. `lease_status` is permissionless.
+| Variant | Meaning | `remaining_ledgers` |
+|---|---|---|
+| `Missing` | No record exists (never granted or revoked) | — |
+| `Active(remaining)` | Lease is live; `remaining = expires_at - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `expires_at ≤ ledger.sequence()` | 0 |
 
-  *Expiry boundary:* a lease with `expires_at == ledger.sequence()` returns
-  `Expired`, not `Active` — consistent with the exclusive-boundary rule.
+`Active` and `Expired` both extend the persistent-entry TTL, matching
+`is_valid` and `get_lease`. `lease_status` is permissionless.
 
-- **`check_leases` (fixes #216)** accepts a `Vec<(resource_id, buyer)>` of up
-  to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<LeaseStatus>` that is
-  index-aligned with the input. Missing entries return `Missing` rather than an
-  error. The cap keeps every call within the per-transaction ledger-entry
-  budget; callers with more than 50 pairs should paginate.
+**Expiry boundary:** a lease with `expires_at == ledger.sequence()` returns
+`Expired`, not `Active` — consistent with the exclusive-boundary rule.
 
-- **`revoke_leases` (fixes #217)** accepts a `Vec<(resource_id, buyer)>` of up
-  to `MAX_BATCH_SIZE` (50) pairs and revokes each. Missing entries are silently
-  skipped (no error, no event). Duplicate pairs are also silently handled: the
-  first occurrence removes the record; subsequent occurrences find it absent and
-  skip. A `revoke` event is emitted for each entry that is actually removed.
-  Empty and oversized batches are rejected before any write.
+#### `check_leases` (fixes #216)
+
+`check_leases` accepts a `Vec<(resource_id, buyer)>` of up
+to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<LeaseStatus>` that is
+index-aligned with the input. Missing entries return `Missing` rather than an
+error. The cap keeps every call within the per-transaction ledger-entry
+budget; callers with more than 50 pairs should paginate.
+
+#### `revoke_leases` (fixes #217)
+
+`revoke_leases` accepts a `Vec<(resource_id, buyer)>` of up
+to `MAX_BATCH_SIZE` (50) pairs and revokes each. Missing entries are silently
+skipped (no error, no event). Duplicate pairs are also silently handled: the
+first occurrence removes the record; subsequent occurrences find it absent and
+skip. A `revoke` event is emitted for each entry that is actually removed.
+Empty and oversized batches are rejected before any write.
 
 ### Instance TTL maintenance (fixes #218)
 
@@ -722,7 +775,7 @@ Instance storage holds the admin address and version string. Its TTL is bumped
 as a side-effect of every admin-gated write call (`grant_lease`,
 `extend_lease`, `revoke_lease`, `revoke_leases`, `set_admin`, etc.).
 
-**During read-heavy phases** — many `is_valid`, `get_lease`, `lease_status`,
+During read-heavy phases — many `is_valid`, `get_lease`, `lease_status`,
 or `check_leases` calls with no writes — the instance entry is not touched, so
 its TTL drifts down. If the instance entry archives, every subsequent call,
 including reads, will fail with a host-level trap until the instance is
@@ -839,7 +892,7 @@ pub struct Subscription {
 
 /// Returned by sub_status and check_subscriptions.
 pub enum SubStatus {
-    Missing,       // no record for this pair
+    Missing,       // no record for this pair (never subscribed)
     Active(u32),   // live; value is ledgers until current_period_end
     Expired,       // record exists but current_period_end <= ledger.sequence()
 }
@@ -851,6 +904,7 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 |---|---|
 | `MAX_PLAN_ID_LEN` | 64 bytes |
 | `MAX_BATCH_SIZE` | 50 |
+| `CYCLE` | `30 * 17_280` ledgers (≈ 30 days) — fixed by the contract, not caller-supplied |
 
 ### Functions
 
@@ -859,66 +913,140 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 | `init(admin)` | — (one-time) | `()` | `AlreadyInitialised` |
 | `admin()` | — | `Address` | `NotInitialised` |
 | `set_admin(new_admin)` | Admin | `()` | `NotInitialised`, `SameAdmin` |
-| `create_plan(publisher, id, price, period_ledgers)` | `publisher` | `()` | `InvalidPrice`, `InvalidPeriod`, `AlreadyExists`, `InvalidPlanId` |
-| `set_plan_price(id, new_price)` | Publisher | `()` | `InvalidPrice`, `NotFound` |
-| `set_plan_active(id, active)` | Publisher | `()` | `NotFound` |
-| `transfer_plan(id, new_publisher)` | Publisher | `()` | `NotFound` |
-| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `NotFound`, `PlanInactive`, `AlreadySubscribed` |
-| `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `NotFound`, `PlanInactive`, `NotSubscribed` |
-| `cancel(plan_id, subscriber)` | Subscriber | `()` | `NotSubscribed` |
-| `is_active(plan_id, subscriber)` | — | `bool` | — |
-| `get_subscription(plan_id, subscriber)` | — | `Subscription` (even if expired) | `NotSubscribed` |
-| `get_plan(id)` | — | `Plan` | `NotFound` |
-| `sub_status(plan_id, subscriber)` | — | `SubStatus` — `Missing`, `Active(remaining)`, or `Expired` | — |
+| `create_plan(publisher, plan_id, price_per_cycle)` | `publisher` | `()` — cycle length is fixed at `CYCLE` (30 days) | `InvalidPlanId`, `InvalidPrice`, `PlanExists` |
+| `set_plan_active(plan_id, active)` | Publisher | `()` — no-op if the flag is unchanged (#226) | `PlanNotFound` |
+| `subscribe(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `PlanInactive`, `AlreadySubbed`, `Overflow` |
+| `renew(plan_id, subscriber, payment_reference)` | Admin | `Subscription` | `NotInitialised`, `PlanNotFound`, `SubNotFound`, `Overflow` |
+| `cancel(plan_id, subscriber)` | Subscriber | `()` — idempotent; sets `cancelled` flag, record retained | `SubNotFound` |
+| `is_active(plan_id, subscriber)` | — | `bool` — pure read, no TTL extension | — |
+| `get_subscription(plan_id, subscriber)` | — | `Subscription` (even if expired/cancelled; TTL extended) | `SubNotFound` |
+| `get_plan(plan_id)` | — | `Plan` (no TTL extension) | `PlanNotFound` |
+| `sub_status(plan_id, subscriber)` | — | `SubStatus` — `Missing`, `Active(remaining)`, or `Expired` (TTL extended) | — |
 | `check_subscriptions(queries)` | — | `Vec<SubStatus>` — index-aligned with input | `SubNotFound` (empty batch), `BatchTooLarge` (> `MAX_BATCH_SIZE`) |
 | `get_version()` | — | `String` | — |
 | `is_compatible()` | — | `bool` — stored version == compiled | — |
 | `upgrade(new_wasm_hash)` | Admin | `()` | `NotInitialised` |
-| `migrate()` | Admin | `()` — refreshes the stored version after `upgrade` | `NotInitialised` |
+| `migrate()` | Admin | `()` — refreshes the stored version after upgrade | `NotInitialised` |
 
 ### Semantics
 
-- `create_plan` rejects a zero price, zero period, and empty/>64 bytes plan ID.
-- `subscribe` rejects a plan that is inactive and a subscriber that already has
-  a subscription for the plan. The new window is `now + period_ledgers`.
-  Requires a `payment_reference`.
-- `renew` extends the subscription by `period_ledgers` from `max(expires_at, now)`.
-  Requires a `payment_reference`.
-  - While the subscription is still active (`expires_at > now`) the new expiry is
-    `expires_at + period_ledgers`, so renewals stack without losing paid time.
-  - After a lapse (`expires_at <= now`) the new expiry is `now + period_ledgers`,
-    i.e. the window restarts from the current ledger.
-  - **Gap is unbounded.** There is no cap on how long a subscription may sit
-    expired before a renewal: a renewal after any gap (days, months, years)
-    restarts a full `period_ledgers` window from `now`. This is intentional —
-    the contract does not attempt to charge or back-fill for the lapsed period,
-    and no retroactive access is granted. Callers that need to enforce a maximum
-    grace window must do so off-contract before invoking `renew`.
-  - Zero / overflowing extensions are rejected (`InvalidPeriod`).
-- `cancel` marks the subscription cancelled. Access continues until `current_period_end`. Calling `cancel` a second time is a no-op (idempotent).
+- `create_plan` takes three arguments — `publisher`, `plan_id`,
+  `price_per_cycle`. The billing cycle is fixed by the contract at `CYCLE`
+  (30 days, `30 * 17_280` ledgers); there is no `period_ledgers` parameter and
+  no period validation. Errors: `InvalidPlanId` (empty or > 64-byte plan id),
+  `InvalidPrice` (`price_per_cycle <= 0`), `PlanExists` (plan id already
+  registered).
+- `set_plan_active` toggles the `active` flag. No-op if the flag already
+  matches (#226) — no storage write, no event. Only the plan's publisher may
+  call it.
 
-- **`sub_status`** returns a `SubStatus` enum with three variants:
+#### `subscribe` guard and re-subscribe window
 
-  | Variant | Meaning | `remaining` |
-  |---|---|---|
-  | `Missing` | No record exists (never subscribed, or cancelled after expiry) | — |
-  | `Active(remaining)` | Subscription is live; `remaining = current_period_end - ledger.sequence()` | > 0 |
-  | `Expired` | Record exists but `current_period_end ≤ ledger.sequence()` | 0 |
+- Rejects with `PlanInactive` if the plan is inactive.
+- Rejects with `AlreadySubbed` only when an existing record exists **and**
+  is not cancelled **and** its paid window is still open
+  (`!existing.cancelled && existing.current_period_end > now`). An existing
+  cancelled record, or an existing expired record
+  (`current_period_end <= now`), is **not** rejected — the caller can
+  re-subscribe.
+- The new end ledger is `base + CYCLE` where `base` is
+  `existing.current_period_end.max(now)` when a record exists, or `now` when
+  none exists. So a cancelled-but-still-paid record carries its remaining
+  paid time over into the new cycle, while an expired record restarts from
+  `now`. Overflow of `base + CYCLE` returns `Overflow`.
+- Requires a `payment_reference`.
 
-  A cancelled-but-active subscription (cancelled flag set but period not yet elapsed) returns `Active` — the subscriber still has access until `current_period_end`. The persistent-entry TTL is extended when a record is found, matching `is_active` and `get_subscription`.
+Re-subscribe examples (fixed `CYCLE` = 30 days):
 
-  *Expiry boundary:* `current_period_end == ledger.sequence()` returns `Expired`, not `Active` — consistent with the exclusive-boundary rule.
+| Scenario | Existing record | `base` | New `current_period_end` |
+|---|---|---|---|
+| Fresh subscribe at ledger 1000 | none | `now` = 1000 | `1000 + CYCLE` |
+| Cancelled-but-paid: existing `current_period_end` = 2000, `now` = 1500 | `cancelled = true`, paid window still open | `max(2000, 1500)` = 2000 | `2000 + CYCLE` (carries paid time over) |
+| Expired: existing `current_period_end` = 800, `now` = 1500 | `current_period_end <= now` | `max(800, 1500)` = 1500 | `1500 + CYCLE` (restarts from `now`) |
 
-- **`check_subscriptions`** accepts a `Vec<(plan_id, subscriber)>` of up to `MAX_BATCH_SIZE` (50) queries and returns a `Vec<SubStatus>` that is index-aligned with the input. Missing entries return `Missing` rather than an error. An empty batch is rejected with `SubNotFound`; an oversized batch is rejected with `BatchTooLarge`. Both checks happen before any storage read. Callers with more than 50 pairs should paginate.
+#### `renew` arithmetic
+
+- Requires an existing record (`SubNotFound` otherwise) and an active plan
+  (`PlanNotFound` if the plan id is unknown).
+- Computes `base = current_period_end.max(now)` and sets
+  `current_period_end = base + CYCLE` — the added amount is the contract's
+  fixed `CYCLE`, not a caller-supplied or plan-specific period.
+- Overflow of `base + CYCLE` returns `Overflow` (discriminant 11).
+- Clears `cancelled` and increments `total_renewals` (`saturating_add(1)`).
+- Requires a `payment_reference`.
+
+Renewal examples (fixed `CYCLE` = 30 days):
+
+| Scenario | `now` | Existing `current_period_end` | `base` | New `current_period_end` |
+|---|---|---|---|---|
+| Active renewal | 1500 | 2000 | `max(2000, 1500)` = 2000 | `2000 + CYCLE` |
+| Renewal after lapse | 5000 | 2000 | `max(2000, 5000)` = 5000 | `5000 + CYCLE` |
+| Boundary (`now == current_period_end`) | 2000 | 2000 | `max(2000, 2000)` = 2000 | `2000 + CYCLE` |
+
+Renewals stack without losing paid time while active; after a lapse the
+window restarts from `now`. **The gap is unbounded:** there is no cap on how
+long a subscription may sit expired before a renewal — a renewal after any
+gap restarts a full `CYCLE` window from `now`, and no retroactive access is
+granted. Callers that need a maximum grace window must enforce it
+off-contract before invoking `renew`.
+
+#### `cancel`
+
+`cancel` marks the subscription `cancelled` and leaves the record in place —
+the record is **never deleted**. Access continues until `current_period_end`.
+Calling `cancel` a second time is a no-op (idempotent, #229). Because the
+record is retained, a subscription cancelled after its paid window has
+elapsed still exists and reports `SubStatus::Expired` (not `Missing`). The
+contract's `cancel` body is `sub.cancelled = true; Self::save_sub(...)` — no
+`remove`.
+
+#### `sub_status`
+
+`sub_status` returns a `SubStatus` enum with three variants:
+
+| Variant | Meaning | `remaining` |
+|---|---|---|
+| `Missing` | No record exists for this pair (never subscribed) | — |
+| `Active(remaining)` | Subscription is live; `remaining = current_period_end - ledger.sequence()` | > 0 |
+| `Expired` | Record exists but `current_period_end ≤ ledger.sequence()`. Includes a record whose `cancelled` flag was set after expiry, because `cancel` does not delete the record. | 0 |
+
+A cancelled-but-active subscription (`cancelled` flag set but period not yet
+elapsed) returns `Active` — the subscriber still has access until
+`current_period_end`. A cancelled-after-expiry subscription returns
+`Expired`, because the record was retained. `sub_status` extends the
+persistent-entry TTL when a record is found — same as `get_subscription`.
+`is_active` does **not** extend the TTL (see below).
+
+**Expiry boundary:** `current_period_end == ledger.sequence()` returns
+`Expired`, not `Active` — consistent with the exclusive-boundary rule.
+
+#### `is_active` and TTL
+
+`is_active` does **not** request a TTL extension. It reads `DataKey::Sub`
+and returns `current_period_end > ledger.sequence()`; it does not call
+`extend_ttl`. `get_subscription` and `sub_status` (and each per-pair entry
+in `check_subscriptions`) do request a TTL extension when a record is
+found. Use `get_subscription` or `sub_status` when you also want the
+persistent entry's TTL refreshed; use `is_active` for a pure-read boolean
+that does not write a footprint entry.
+
+#### `check_subscriptions`
+
+`check_subscriptions` accepts a `Vec<(plan_id, subscriber)>` of up to
+`MAX_BATCH_SIZE` (50) queries and returns a `Vec<SubStatus>` that is
+index-aligned with the input. Missing entries return `Missing` rather than an
+error. An empty batch is rejected with `SubNotFound`; an oversized batch is
+rejected with `BatchTooLarge`. Both checks happen before any storage read.
+Callers with more than 50 pairs should paginate.
 
 ### Storage
 
 | Key | Storage | Value | TTL |
 |---|---|---|---|
-| `Admin` | instance | `Address` | instance bumped to 90 days on admin calls |
+| `Admin` | instance | `Address` | instance bumped to 365 days on admin calls |
 | `Version` | instance | `String` | — |
-| `Plan(id)` | persistent | `Plan` | bumped to 90 days on write |
-| `Subscription(plan_id, subscriber)` | persistent | `Subscription` | bumped to 90 days on write |
+| `Plan(id)` | persistent | `Plan` | bumped to 365 days on write |
+| `Subscription(plan_id, subscriber)` | persistent | `Subscription` | bumped to 365 days on write |
 
 ### Events
 
@@ -926,7 +1054,7 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 |---|---|
 | `("init",)` | admin |
 | `("setadmin",)` | new admin |
-| `("plan", plan_id, publisher)` | price_per_cycle |
+| `("plan", plan_id, publisher)` | `price_per_cycle` |
 | `("setactive", id)` | active |
 | `("subscribe", plan_id, subscriber)` | `(current_period_end, price, payment_reference)` |
 | `("renew", plan_id, subscriber)` | `(current_period_end, price, payment_reference)` |
@@ -940,902 +1068,906 @@ for how they compare with the other contracts.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `PlanNotFound` | No plan with `id`. |
-| 3 | `PlanInactive` | Plan is deactivated. |
-| 4 | `AlreadySubbed` | Subscriber already has a subscription for the plan. |
-| 5 | `SubNotFound` | No subscription for the pair. |
-| 6 | `Cancelled` | Subscription is already cancelled. |
-| 7 | `InvalidPrice` | Price ≤ 0. |
+| 2 | `PlanNotFound` | No plan with `plan_id`. Returned by `get_plan`, `set_plan_active`, `subscribe`, and `renew`. |
+| 3 | `PlanInactive` | Plan is deactivated. Returned by `subscribe`. |
+| 4 | `AlreadySubbed` | A live subscription already exists for the `(plan_id, subscriber)` pair. Returned by `subscribe` when an existing record is not cancelled and `current_period_end > ledger.sequence()`. |
+| 5 | `SubNotFound` | No subscription record for the pair. Returned by `renew`, `cancel`, and `get_subscription`; also returned by `check_subscriptions` for an empty batch. |
+| 6 | `Cancelled` | Subscription is already cancelled. Reserved — `cancel` is idempotent (#229) and returns `Ok(())` on an already-cancelled subscription rather than this code. |
+| 7 | `InvalidPrice` | `price_per_cycle <= 0`. Returned by `create_plan`. |
 | 8 | `NotInitialised` | Admin-only call before `init`. |
 | 9 | `AlreadyInitialised` | `init` called twice. |
-| 10 | `PlanExists` | Plan ID already registered. |
-| 11 | `Overflow` | Reserved error discriminant for overflow. |
-| 12 | `InvalidPlanId` | `plan_id` is empty or > 64 bytes. |
-| 13 | `SameAdmin` | The new admin address is the same as the current admin address. |
+| 10 | `PlanExists` | A plan with this `plan_id` already exists. Returned by `create_plan`. |
+| 11 | `Overflow` | Adding `CYCLE` to the starting ledger would overflow `u32`. Returned by `subscribe` and `renew` when computing the new `current_period_end`. |
+| 12 | `InvalidPlanId` | `plan_id` is empty or > 64 bytes (`MAX_PLAN_ID_LEN`). Returned by `create_plan`. |
+| 13 | `SameAdmin` | The new admin address is the same as the current admin address. Returned by `set_admin`. |
 | 14 | `BatchTooLarge` | `check_subscriptions` received more than `MAX_BATCH_SIZE` (50) pairs. |
 
 ### Compatibility with existing deployments
 
-`sub_status` and `check_subscriptions` are **additive read-only entrypoints**.
+`sub_status` and `check_subscriptions` are additive read-only entrypoints.
 They add no new storage keys and do not modify any existing entry. All existing
 `Subscription` and `Plan` records are readable as-is; no migration is required.
-The new `SubStatus` contracttype and `BatchTooLarge` error code (14) are purely
+The new `SubStatus` `contracttype` and `BatchTooLarge` error code (14) are purely
 additive: older SDK-generated clients that do not know about them will simply
 not call the new functions. The existing `is_active` entrypoint is unaffected.
+
+---
 
 ## Exported entrypoints
 
 Each heading combines the contract name and the exported Rust method. The host supplies the environment argument.
 
-### `access_lease__init`
+### access_lease__init
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| admin | Address |
-
-### `access_lease__admin`
-
-Returns: Result<Address, Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `admin` | `Address` |
 
-### `access_lease__set_admin`
+### access_lease__admin
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| new_admin | Address |
-
-### `access_lease__propose_admin`
-
-Returns: Result<(), Error>
+Returns: `Result<Address, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| pending_admin | Address |
+| `env` | `Env` |
 
-### `access_lease__accept_admin`
+### access_lease__set_admin
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| pending_admin | Address |
-
-### `access_lease__cancel_admin_proposal`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `new_admin` | `Address` |
 
-### `access_lease__pending_admin`
+### access_lease__propose_admin
 
-Returns: Option<Address>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `access_lease__pending_admin_proposal`
-
-Returns: Option<PendingAdminProposal>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `pending_admin` | `Address` |
 
-### `access_lease__get_version`
+### access_lease__accept_admin
 
-Returns: String
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `access_lease__is_compatible`
-
-Returns: bool
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `pending_admin` | `Address` |
 
-### `access_lease__grant_lease`
+### access_lease__cancel_admin_proposal
 
-Returns: Result<Lease, Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
-| duration_ledgers | u32 |
-
-### `access_lease__grant_leases`
-
-Returns: Result<soroban_sdk::Vec<Lease>, Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| requests | soroban_sdk::Vec<(String, Address, u32)> |
+| `env` | `Env` |
 
-### `access_lease__extend_lease`
+### access_lease__pending_admin
 
-Returns: Result<Lease, Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
-| extra_ledgers | u32 |
-
-### `access_lease__is_valid`
-
-Returns: bool
+Returns: `Option<Address>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
+| `env` | `Env` |
 
-### `access_lease__get_lease`
+### access_lease__pending_admin_proposal
 
-Returns: Result<Lease, Error>
+Returns: `Option<PendingAdminProposal>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
+| `env` | `Env` |
 
-### `access_lease__revoke_lease`
+### access_lease__get_version
 
-Returns: Result<(), Error>
+Returns: `String`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
+| `env` | `Env` |
 
-### `access_lease__revoke_leases`
+### access_lease__is_compatible
 
-Returns: Result<(), Error>
+Returns: `bool`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| pairs | soroban_sdk::Vec<(String, Address)> |
+| `env` | `Env` |
 
-### `access_lease__lease_status`
+### access_lease__grant_lease
 
-Returns: LeaseStatus
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| resource_id | String |
-| buyer | Address |
-
-### `access_lease__check_leases`
-
-Returns: Result<soroban_sdk::Vec<LeaseStatus>, Error>
+Returns: `Result<Lease, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| queries | soroban_sdk::Vec<(String, Address)> |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
+| `duration_ledgers` | `u32` |
 
-### `access_lease__extend_instance_ttl`
+### access_lease__grant_leases
 
-Returns: ()
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `access_lease__upgrade`
-
-Returns: Result<(), Error>
+Returns: `Result<soroban_sdk::Vec<Lease>, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| new_wasm_hash | BytesN<32> |
+| `env` | `Env` |
+| `requests` | `soroban_sdk::Vec<(String, Address, u32)>` |
 
-### `access_lease__migrate`
+### access_lease__extend_lease
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `subscription__init`
-
-Returns: Result<(), Error>
+Returns: `Result<Lease, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| admin | Address |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
+| `extra_ledgers` | `u32` |
 
-### `subscription__admin`
+### access_lease__is_valid
 
-Returns: Result<Address, Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `subscription__set_admin`
-
-Returns: Result<(), Error>
+Returns: `bool`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| new_admin | Address |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
 
-### `subscription__create_plan`
+### access_lease__get_lease
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| publisher | Address |
-| plan_id | String |
-| price_per_cycle | i128 |
-
-### `subscription__set_plan_active`
-
-Returns: Result<(), Error>
+Returns: `Result<Lease, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| plan_id | String |
-| active | bool |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
 
-### `subscription__get_plan`
+### access_lease__revoke_lease
 
-Returns: Result<Plan, Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| plan_id | String |
-
-### `subscription__subscribe`
-
-Returns: Result<Subscription, Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
-| payment_reference | String |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
 
-### `subscription__renew`
+### access_lease__revoke_leases
 
-Returns: Result<Subscription, Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
-| payment_reference | String |
-
-### `subscription__cancel`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
+| `env` | `Env` |
+| `pairs` | `soroban_sdk::Vec<(String, Address)>` |
 
-### `subscription__is_active`
+### access_lease__lease_status
 
-Returns: bool
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
-
-### `subscription__get_subscription`
-
-Returns: Result<Subscription, Error>
+Returns: `LeaseStatus`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
+| `env` | `Env` |
+| `resource_id` | `String` |
+| `buyer` | `Address` |
 
-### `subscription__sub_status`
+### access_lease__check_leases
 
-Returns: SubStatus
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| plan_id | String |
-| subscriber | Address |
-
-### `subscription__check_subscriptions`
-
-Returns: Result<soroban_sdk::Vec<SubStatus>, Error>
+Returns: `Result<soroban_sdk::Vec<LeaseStatus>, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| queries | soroban_sdk::Vec<(String, Address)> |
+| `env` | `Env` |
+| `queries` | `soroban_sdk::Vec<(String, Address)>` |
 
-### `subscription__get_version`
+### access_lease__extend_instance_ttl
 
-Returns: String
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `subscription__is_compatible`
-
-Returns: bool
+Returns: `()`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
 
-### `subscription__upgrade`
+### access_lease__upgrade
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| new_wasm_hash | BytesN<32> |
-
-### `subscription__migrate`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `new_wasm_hash` | `BytesN<32>` |
 
-### `vault_registry__init`
+### access_lease__migrate
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| admin | Address |
-
-### `vault_registry__admin`
-
-Returns: Result<Address, Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
 
-### `vault_registry__upgrade`
+### subscription__init
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| new_wasm_hash | BytesN<32> |
-
-### `vault_registry__migrate`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `admin` | `Address` |
 
-### `vault_registry__register`
+### subscription__admin
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| creator | Address |
-| id | String |
-| price | i128 |
-| metadata | String |
-| tags | Vec<String> |
-
-### `vault_registry__set_price`
-
-Returns: Result<(), Error>
+Returns: `Result<Address, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
-| new_price | i128 |
+| `env` | `Env` |
 
-### `vault_registry__update_metadata`
+### subscription__set_admin
 
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
-| metadata | String |
+| `env` | `Env` |
+| `new_admin` | `Address` |
 
-### `vault_registry__set_tags`
+### subscription__create_plan
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| id | String |
-| tags | Vec<String> |
-
-### `vault_registry__propose_transfer`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
-| new_creator | Address |
+| `env` | `Env` |
+| `publisher` | `Address` |
+| `plan_id` | `String` |
+| `price_per_cycle` | `i128` |
 
-### `vault_registry__accept_transfer`
+### subscription__set_plan_active
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| id | String |
-| new_creator | Address |
-
-### `vault_registry__cancel_transfer`
-
-Returns: Result<(), Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `active` | `bool` |
 
-### `vault_registry__set_listed`
+### subscription__get_plan
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| id | String |
-| listed | bool |
-
-### `vault_registry__delist`
-
-Returns: Result<(), Error>
+Returns: `Result<Plan, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
+| `env` | `Env` |
+| `plan_id` | `String` |
 
-### `vault_registry__retire_resource`
+### subscription__subscribe
 
-Returns: Result<(), Error>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| id | String |
-
-### `vault_registry__list`
-
-Returns: Vec<Resource>
+Returns: `Result<Subscription, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| start | u32 |
-| limit | u32 |
-| only_listed | bool |
-| tag | Option<String> |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
+| `payment_reference` | `String` |
 
-### `vault_registry__list_ids`
+### subscription__renew
 
-Returns: Vec<String>
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| start | u32 |
-| limit | u32 |
-
-### `vault_registry__get`
-
-Returns: Result<Resource, Error>
+Returns: `Result<Subscription, Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
+| `payment_reference` | `String` |
 
-### `vault_registry__exists`
+### subscription__cancel
 
-Returns: bool
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-| id | String |
-
-### `vault_registry__get_owner`
-
-Returns: Result<Address, Error>
+Returns: `Result<(), Error>`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
-| id | String |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
 
-### `vault_registry__count`
+### subscription__is_active
 
-Returns: u32
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `vault_registry__version`
-
-Returns: String
+Returns: `bool`
 
 | Parameter | Type |
 |---|---|
-| env | Env |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
 
-### `vault_registry__get_version`
+### subscription__get_subscription
 
-Returns: String
-
-| Parameter | Type |
-|---|---|
-| env | Env |
-
-### `vault_registry__is_compatible`
-
-Returns: bool
+Returns: `Result<Subscription, Error>`
 
 | Parameter | Type |
 |---|---|
-| version | String |
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
+
+### subscription__sub_status
+
+Returns: `SubStatus`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `plan_id` | `String` |
+| `subscriber` | `Address` |
+
+### subscription__check_subscriptions
+
+Returns: `Result<soroban_sdk::Vec<SubStatus>, Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `queries` | `soroban_sdk::Vec<(String, Address)>` |
+
+### subscription__get_version
+
+Returns: `String`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### subscription__is_compatible
+
+Returns: `bool`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### subscription__upgrade
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `new_wasm_hash` | `BytesN<32>` |
+
+### subscription__migrate
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__init
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `admin` | `Address` |
+
+### vault_registry__admin
+
+Returns: `Result<Address, Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__upgrade
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `new_wasm_hash` | `BytesN<32>` |
+
+### vault_registry__migrate
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__register
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `creator` | `Address` |
+| `id` | `String` |
+| `price` | `i128` |
+| `metadata` | `String` |
+| `tags` | `Vec<String>` |
+
+### vault_registry__set_price
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `new_price` | `i128` |
+
+### vault_registry__update_metadata
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `metadata` | `String` |
+
+### vault_registry__set_tags
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `tags` | `Vec<String>` |
+
+### vault_registry__propose_transfer
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `new_creator` | `Address` |
+
+### vault_registry__accept_transfer
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `new_creator` | `Address` |
+
+### vault_registry__cancel_transfer
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__set_listed
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+| `listed` | `bool` |
+
+### vault_registry__delist
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__retire_resource
+
+Returns: `Result<(), Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__list
+
+Returns: `Vec<Resource>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `start` | `u32` |
+| `limit` | `u32` |
+| `only_listed` | `bool` |
+| `tag` | `Option<String>` |
+
+### vault_registry__list_ids
+
+Returns: `Vec<String>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `start` | `u32` |
+| `limit` | `u32` |
+
+### vault_registry__get
+
+Returns: `Result<Resource, Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__exists
+
+Returns: `bool`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__get_owner
+
+Returns: `Result<Address, Error>`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+| `id` | `String` |
+
+### vault_registry__count
+
+Returns: `u32`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__version
+
+Returns: `String`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__get_version
+
+Returns: `String`
+
+| Parameter | Type |
+|---|---|
+| `env` | `Env` |
+
+### vault_registry__is_compatible
+
+Returns: `bool`
+
+| Parameter | Type |
+|---|---|
+| `version` | `String` |
+
+---
 
 ## Event reference
 
 Topics appear in emission order. The first topic identifies the event.
 
-### `access_lease__InitEvent`
+### access_lease__InitEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | init |
-| data | admin | Address |
-
-### `access_lease__SetAdminEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | setadmin |
-| data | new_admin | Address |
+| topic | discriminator | `init` |
+| data | `admin` | `Address` |
 
-### `access_lease__ProposeAdminEvent`
+### access_lease__SetAdminEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | proposeadmin |
-| data | pending_admin | Address |
-
-### `access_lease__AcceptAdminEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | acceptadmin |
-| data | new_admin | Address |
+| topic | discriminator | `setadmin` |
+| data | `new_admin` | `Address` |
 
-### `access_lease__CancelAdminProposalEvent`
+### access_lease__ProposeAdminEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | canceladmin |
-| data | cancelled_pending_admin | Address |
-
-### `access_lease__GrantEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | grant |
-| topic | resource_id | String |
-| topic | buyer | Address |
-| data | expires_at | u32 |
+| topic | discriminator | `proposeadmin` |
+| data | `pending_admin` | `Address` |
 
-### `access_lease__ExtendEvent`
+### access_lease__AcceptAdminEvent
 
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | extend |
-| topic | resource_id | String |
-| topic | buyer | Address |
-| data | expires_at | u32 |
+| topic | discriminator | `acceptadmin` |
+| data | `new_admin` | `Address` |
 
-### `access_lease__RevokeEvent`
+### access_lease__CancelAdminProposalEvent
 
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | revoke |
-| topic | resource_id | String |
-| topic | buyer | Address |
+| topic | discriminator | `canceladmin` |
+| data | `cancelled_pending_admin` | `Address` |
 
-### `access_lease__UpgradeEvent`
+### access_lease__GrantEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | upgrade |
-| data | new_wasm_hash | BytesN<32> |
-
-### `access_lease__MigrateEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | migrate |
-| data | new_version | String |
+| topic | discriminator | `grant` |
+| topic | `resource_id` | `String` |
+| topic | `buyer` | `Address` |
+| data | `expires_at` | `u32` |
 
-### `subscription__InitEvent`
+### access_lease__ExtendEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | init |
-| data | admin | Address |
-
-### `subscription__SetAdminEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | setadmin |
-| data | new_admin | Address |
+| topic | discriminator | `extend` |
+| topic | `resource_id` | `String` |
+| topic | `buyer` | `Address` |
+| data | `expires_at` | `u32` |
 
-### `subscription__PlanCreatedEvent`
+### access_lease__RevokeEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | plan |
-| topic | plan_id | String |
-| topic | publisher | Address |
-| data | price_per_cycle | i128 |
-
-### `subscription__PlanActiveEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | setactive |
-| topic | plan_id | String |
-| data | active | bool |
+| topic | discriminator | `revoke` |
+| topic | `resource_id` | `String` |
+| topic | `buyer` | `Address` |
 
-### `subscription__SubscribedEvent`
+### access_lease__UpgradeEvent
 
-data_format: vec
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | subscribe |
-| topic | plan_id | String |
-| topic | subscriber | Address |
-| data | current_period_end | u32 |
-| data | price | i128 |
-| data | payment_reference | String |
-
-### `subscription__RenewedEvent`
-
-data_format: vec
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | renew |
-| topic | plan_id | String |
-| topic | subscriber | Address |
-| data | current_period_end | u32 |
-| data | price | i128 |
-| data | payment_reference | String |
+| topic | discriminator | `upgrade` |
+| data | `new_wasm_hash` | `BytesN<32>` |
 
-### `subscription__CancelledEvent`
+### access_lease__MigrateEvent
 
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | cancel |
-| topic | plan_id | String |
-| topic | subscriber | Address |
+| topic | discriminator | `migrate` |
+| data | `new_version` | `String` |
 
-### `subscription__UpgradeEvent`
+### subscription__InitEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | upgrade |
-| data | new_wasm_hash | BytesN<32> |
-
-### `vault_registry__InitEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | init |
-| data | admin | Address |
+| topic | discriminator | `init` |
+| data | `admin` | `Address` |
 
-### `vault_registry__UpgradeEvent`
+### subscription__SetAdminEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | upgrade |
-| data | new_wasm_hash | BytesN<32> |
-
-### `vault_registry__RegisterEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | register |
-| topic | creator | Address |
-| data | id | String |
+| topic | discriminator | `setadmin` |
+| data | `new_admin` | `Address` |
 
-### `vault_registry__SetPriceEvent`
+### subscription__PlanCreatedEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | setprice |
-| topic | id | String |
-| data | price | i128 |
-
-### `vault_registry__UpdateMetadataEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | updmeta |
-| topic | id | String |
-| data | new_metadata | String |
+| topic | discriminator | `plan` |
+| topic | `plan_id` | `String` |
+| topic | `publisher` | `Address` |
+| data | `price_per_cycle` | `i128` |
 
-### `vault_registry__SetTagsEvent`
+### subscription__PlanActiveEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | settags |
-| topic | id | String |
-| data | tags | Vec<String> |
-
-### `vault_registry__ProposeTransferEvent`
-
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | proptrans |
-| topic | id | String |
-| data | proposed_creator | Address |
+| topic | discriminator | `setactive` |
+| topic | `plan_id` | `String` |
+| data | `active` | `bool` |
 
-### `vault_registry__TransferEvent`
+### subscription__SubscribedEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | transfer |
-| topic | id | String |
-| data | new_creator | Address |
-
-### `vault_registry__CancelTransferEvent`
-
-data_format: single-value
+`data_format: vec`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | canceltrans |
-| topic | id | String |
+| topic | discriminator | `subscribe` |
+| topic | `plan_id` | `String` |
+| topic | `subscriber` | `Address` |
+| data | `current_period_end` | `u32` |
+| data | `price` | `i128` |
+| data | `payment_reference` | `String` |
 
-### `vault_registry__SetListedEvent`
+### subscription__RenewedEvent
 
-data_format: single-value
-
-| Kind | Field | Type or value |
-|---|---|---|
-| topic | discriminator | setlisted |
-| topic | id | String |
-| data | listed | bool |
-
-### `vault_registry__ResourceDelistedEvent`
-
-data_format: single-value
+`data_format: vec`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | delist |
-| topic | id | String |
-| data | caller | Address |
+| topic | discriminator | `renew` |
+| topic | `plan_id` | `String` |
+| topic | `subscriber` | `Address` |
+| data | `current_period_end` | `u32` |
+| data | `price` | `i128` |
+| data | `payment_reference` | `String` |
 
-### `vault_registry__ResourceRetiredEvent`
+### subscription__CancelledEvent
 
-data_format: single-value
+`data_format: single-value`
 
 | Kind | Field | Type or value |
 |---|---|---|
-| topic | discriminator | retire |
-| topic | id | String |
-| data | admin | Address |
+| topic | discriminator | `cancel` |
+| topic | `plan_id` | `String` |
+| topic | `subscriber` | `Address` |
+
+### subscription__UpgradeEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `upgrade` |
+| data | `new_wasm_hash` | `BytesN<32>` |
+
+### vault_registry__InitEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `init` |
+| data | `admin` | `Address` |
+
+### vault_registry__UpgradeEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `upgrade` |
+| data | `new_wasm_hash` | `BytesN<32>` |
+
+### vault_registry__RegisterEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `register` |
+| topic | `creator` | `Address` |
+| data | `id` | `String` |
+
+### vault_registry__SetPriceEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `setprice` |
+| topic | `id` | `String` |
+| data | `price` | `i128` |
+
+### vault_registry__UpdateMetadataEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `updmeta` |
+| topic | `id` | `String` |
+| data | `new_metadata` | `String` |
+
+### vault_registry__SetTagsEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `settags` |
+| topic | `id` | `String` |
+| data | `tags` | `Vec<String>` |
+
+### vault_registry__ProposeTransferEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `proptrans` |
+| topic | `id` | `String` |
+| data | `proposed_creator` | `Address` |
+
+### vault_registry__TransferEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `transfer` |
+| topic | `id` | `String` |
+| data | `new_creator` | `Address` |
+
+### vault_registry__CancelTransferEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `canceltrans` |
+| topic | `id` | `String` |
+
+### vault_registry__SetListedEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `setlisted` |
+| topic | `id` | `String` |
+| data | `listed` | `bool` |
+
+### vault_registry__ResourceDelistedEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `delist` |
+| topic | `id` | `String` |
+| data | `caller` | `Address` |
+
+### vault_registry__ResourceRetiredEvent
+
+`data_format: single-value`
+
+| Kind | Field | Type or value |
+|---|---|---|
+| topic | discriminator | `retire` |
+| topic | `id` | `String` |
+| data | `admin` | `Address` |
