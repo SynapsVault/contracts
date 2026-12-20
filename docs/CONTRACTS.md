@@ -435,11 +435,18 @@ Round-trip examples:
 | `get_owner(id)` | — | `Address` | `NotFound` |
 | `count()` | — | `u32` | — |
 | `version()` | — | `String` (compiled version) | — |
-| `get_version()` | — | `String` (version stored at `init`) | — |
+| `get_version()` | — | `String` (stored version from `init` / last `migrate`, or compiled version if unset) | — |
 | `is_compatible(version)` | — | `bool` — major.minor matches | — |
 
 The registry itself works without `init`; the admin is only needed for `upgrade`
 and `migrate`. See [Upgrades and migration](#upgrades-and-migration).
+
+**`get_version()` fallback and initialisation:** `get_version()` reads the
+`Version` slot written by `init` and updated by the last `migrate()`. If the
+slot has never been populated (for example before `init`), it falls back to
+returning the compiled crate version. Consequently, a non-empty `get_version()`
+result does **not** prove the contract has been initialised; check `admin()`
+(which returns `NotInitialised` before `init`) to test initialisation state.
 
 ### Ownership transfer (two-step)
 
