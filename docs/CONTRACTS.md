@@ -932,6 +932,14 @@ A subscription is active iff it exists and `current_period_end > ledger.sequence
 ### Semantics
 
 - `create_plan` rejects a zero price, zero period, and empty/>64 bytes plan ID.
+
+#### Subscription payment references
+
+- `payment_reference` is an opaque, non-sensitive token of 1–64 ASCII bytes
+  using only `[A-Za-z0-9_-]`. It is case-sensitive and publicly visible on
+  chain; never include PII, account identifiers, or secrets. Use a fresh
+  reference for each payment attempt. Indexers correlate it with
+  `(plan_id, subscriber)`.
 - `subscribe` rejects a plan that is inactive and a subscriber that already has
   a subscription for the plan. The new window is `now + period_ledgers`.
   Requires a `payment_reference`.
