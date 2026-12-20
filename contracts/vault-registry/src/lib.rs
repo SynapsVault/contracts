@@ -10,6 +10,7 @@
 //! Only the recorded creator can mutate a resource (enforced via
 //! `require_auth`). Ownership can be transferred.
 
+use common::require_admin as common_require_admin;
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN,
     ContractExecutable, Env, IntoVal, String, Val, Vec,
@@ -946,13 +947,19 @@ impl VaultRegistry {
 }
 
 impl VaultRegistry {
+    /// Admin authorization gate shared with the rest of the SynapsVault
+    /// contracts (issue #319).
+    ///
+    /// Loads the admin from instance storage (returning [`Error::NotInitialised`]
+    /// if absent), then delegates the `require_auth()` check to the shared
+    /// [`common::require_admin`] helper.
     fn require_admin(env: &Env) -> Result<(), Error> {
         let admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialised)?;
-        admin.require_auth();
+        common_require_admin(&admin);
         Ok(())
     }
 
