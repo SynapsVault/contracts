@@ -595,7 +595,7 @@ impl SubscriptionManager {
 mod tests {
     use super::*;
     use soroban_sdk::{
-        testutils::{Address as _, Ledger as _},
+        testutils::{Address as _, Events as _, Ledger as _},
         Address, Env, String,
     };
 
@@ -610,6 +610,22 @@ mod tests {
         let plan_id = String::from_str(&env, "plan-a");
         client.create_plan(&publisher, &plan_id, &1_000_000i128);
         (env, id, admin, plan_id)
+    }
+
+    #[test]
+    fn set_admin_returns_ok_and_emits_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(SubscriptionManager, ());
+        let client = SubscriptionManagerClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let new_admin = Address::generate(&env);
+        assert_eq!(client.try_set_admin(&new_admin), Ok(Ok(())));
+        let emitted = env.events().all().filter_by_contract(&client.address);
+        assert_eq!(emitted.events().len(), 1);
+        assert_eq!(client.admin(), new_admin);
     }
 
     // ── error code stability ────────────────────────────────────────────────
