@@ -210,6 +210,11 @@ signature and fail with `NotInitialised` before `init`.
   uploaded) via `update_current_contract`. The new code runs from the next
   invocation onwards; the rest of the `upgrade` call still runs the old code.
 - Emits `("upgrade",)` with the new WASM hash.
+- On `access-lease` and `subscription`, extends the contract **instance** TTL
+  as part of the `require_admin` guard (`env.storage().instance().extend_ttl(...)`).
+  On `vault-registry`, `require_admin` does not call `extend_ttl`, so `upgrade`
+  leaves the instance TTL unchanged (the instance TTL is extended when
+  `migrate()` runs).
 
 **What `upgrade` preserves**
 
@@ -217,7 +222,11 @@ signature and fail with `NotInitialised` before `init`.
 - All storage — instance, persistent and temporary — exactly as it was. That
   includes the admin, every resource, lease, plan and subscription, and the
   stored version string.
-- Entry TTLs. `upgrade` does not extend the TTL of persistent entries.
+- Persistent record TTLs. `upgrade` does not extend the TTL of any persistent
+  entries in any of the three contracts (resources, indexes, pending owners,
+  leases, plans, or subscriptions). Only the contract instance TTL is extended
+  during `upgrade` on `access-lease` and `subscription`; `vault-registry`
+  leaves both persistent and instance TTLs unchanged during `upgrade`.
 
 **What `upgrade` does *not* do**
 
