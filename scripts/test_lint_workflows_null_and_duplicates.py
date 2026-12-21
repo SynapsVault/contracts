@@ -60,3 +60,37 @@ def test_duplicate_job_ids_rejected(tmp_path):
               - run: echo 2
         """)
     assert errs and "wf.yml" in errs[0] and "duplicate key `a`" in errs[0]
+
+
+def test_missing_jobs_rejected(tmp_path):
+    errs = _lint(tmp_path, """\
+        name: Missing jobs
+        """)
+    assert any("`jobs`" in e and "wf.yml" in e for e in errs)
+
+
+def test_null_jobs_rejected(tmp_path):
+    errs = _lint(tmp_path, """\
+        name: Null jobs
+        jobs:
+        """)
+    assert any("`jobs`" in e and "wf.yml" in e for e in errs)
+
+
+def test_empty_jobs_rejected(tmp_path):
+    errs = _lint(tmp_path, """\
+        name: Empty jobs
+        jobs: {}
+        """)
+    assert any("`jobs`" in e and "wf.yml" in e for e in errs)
+
+
+def test_valid_workflow_with_jobs_accepted(tmp_path):
+    assert not _lint(tmp_path, """\
+        name: Valid
+        jobs:
+          a:
+            runs-on: ubuntu-latest
+            steps:
+              - run: echo hi
+        """)
