@@ -30,7 +30,7 @@ const MAX_START: u32 = u32::MAX - 2 * TEST_ENTRY_TTL;
 /// Largest amount of time advanced in one step.
 const MAX_STEP: u32 = 10_000_000;
 
-fn setup<'a>(start: u32) -> (Env, AccessLeaseClient<'a>, String, Address) {
+fn setup(start: u32) -> (Env, Address, String, Address) {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|l| {
@@ -44,7 +44,7 @@ fn setup<'a>(start: u32) -> (Env, AccessLeaseClient<'a>, String, Address) {
     client.init(&Address::generate(&env));
     let rid = String::from_str(&env, "res");
     let buyer = Address::generate(&env);
-    (env, client, rid, buyer)
+    (env, id, rid, buyer)
 }
 
 fn set_ledger(env: &Env, seq: u32) {
@@ -71,7 +71,8 @@ proptest! {
     /// overflowing or over-cap duration without storing anything.
     #[test]
     fn grant_sets_expiry_or_rejects_overflow(now in 0..=MAX_START, duration in 1..=u32::MAX) {
-        let (_env, client, rid, buyer) = setup(now);
+        let (_env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&_env, &id);
         match now.checked_add(duration) {
             Some(expected) => {
                 let lease = client.grant_lease(&rid, &buyer, &duration);
@@ -95,7 +96,8 @@ proptest! {
     /// `expires_at` onwards.
     #[test]
     fn lease_valid_strictly_before_expiry(now in 0..=MAX_START, duration in 1..=MAX_STEP) {
-        let (env, client, rid, buyer) = setup(now);
+        let (env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&env, &id);
         let lease = client.grant_lease(&rid, &buyer, &duration);
 
         set_ledger(&env, lease.expires_at - 1);
@@ -111,7 +113,8 @@ proptest! {
     /// `expires_at`.
     #[test]
     fn grant_ttl_covers_full_lease(now in 0..=MAX_START, duration in 1..=MAX_STEP) {
-        let (env, client, rid, buyer) = setup(now);
+        let (env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&env, &id);
         let lease = client.grant_lease(&rid, &buyer, &duration);
         let remaining = lease.expires_at.saturating_sub(now);
         let ttl = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&DataKey::Lease(rid.clone(), buyer.clone())));
@@ -130,7 +133,8 @@ proptest! {
         elapsed in 0..=MAX_STEP,
         extra in 1..=u32::MAX,
     ) {
-        let (env, client, rid, buyer) = setup(now);
+        let (env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&env, &id);
         let lease = client.grant_lease(&rid, &buyer, &duration);
         let t = now + elapsed;
         set_ledger(&env, t);
@@ -165,7 +169,8 @@ proptest! {
         duration in 1..=MAX_STEP,
         extras in proptest::collection::vec(1u32..=1_000_000, 1..6),
     ) {
-        let (_env, client, rid, buyer) = setup(now);
+        let (_env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&_env, &id);
         let mut expected = client.grant_lease(&rid, &buyer, &duration).expires_at;
         for extra in extras {
             expected += extra;
@@ -186,7 +191,8 @@ proptest! {
         elapsed in 0..=MAX_STEP,
         second in 1..=MAX_STEP,
     ) {
-        let (env, client, rid, buyer) = setup(now);
+        let (env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&env, &id);
         let lease = client.grant_lease(&rid, &buyer, &first);
         let t = now + elapsed;
         set_ledger(&env, t);
@@ -213,7 +219,8 @@ proptest! {
         now in 0..=MAX_START,
         duration in 1..=MAX_STEP,
     ) {
-        let (env, client, rid, buyer) = setup(now);
+        let (env, id, rid, buyer) = setup(now);
+        let client = AccessLeaseClient::new(&env, &id);
         client.grant_lease(&rid, &buyer, &duration);
 
         let new_admin = Address::generate(&env);
