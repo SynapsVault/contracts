@@ -133,12 +133,9 @@ def _find_matching_brace(source: str, open_index: int) -> int:
 # Source parsing: extract event specs from Rust contract sources.
 # ---------------------------------------------------------------------------
 
-# Matches the start of a `#[contractevent...]` attribute.
-CONTRACT_EVENT_ATTR_RE = re.compile(r"#\[\s*contractevent\b")
-
-# Matches the struct declaration following a contractevent attribute.
-STRUCT_AFTER_ATTR_RE = re.compile(
-    r"\s*(?:#\[[^\]]*\]\s*)*"
+# Matches `#[contractevent]` blocks and captures the struct body.
+CONTRACT_EVENT_RE = re.compile(
+    r"#\[contractevent(?:\([^)]*\))?\]\s*(?:#\[[^\]]*\]\s*)*"
     r"(?:pub\s+)?struct\s+(?P<name>\w+)\s*\{(?P<body>[^}]*)\}",
     re.DOTALL,
 )
@@ -154,16 +151,6 @@ FIELD_START_RE = re.compile(r"(?:pub\s+)?(?P<name>\w+)\s*:\s*")
 # Matches `#[contractevent(data_format = "map")]` style attributes.
 DATA_FORMAT_RE = re.compile(r"data_format\s*=\s*\"(?P<fmt>[^\"]+)\"")
 
-# Matches `topics = ["plan"]` or `topics = ["plan", "other"]` in an attribute.
-TOPICS_ARRAY_RE = re.compile(r"topics\s*=\s*\[(?P<items>[^\]]*)\]", re.DOTALL)
-STRING_LITERAL_RE = re.compile(r"\"(?P<value>[^\"]*)\"")
-
-# Matches exported contract entrypoints: `pub fn name(...) -> Ret {`.
-CONTRACT_FN_RE = re.compile(
-    r"pub\s+fn\s+(?P<name>\w+)\s*\((?P<params>(?:[^()]|\([^()]*\))*)\)"
-    r"\s*(?:->\s*(?P<ret>[^{]+?))?\s*\{",
-    re.DOTALL,
-)
 # Matches the start of an exported contract entrypoint: `pub fn name(`.
 CONTRACT_FN_START_RE = re.compile(r"pub\s+fn\s+(?P<name>\w+)\s*\(")
 
@@ -194,35 +181,6 @@ def _line_of(source: str, offset: int) -> int:
     return source.count("\n", 0, offset) + 1
 
 
-def _find_attr_end(source: str, start: int) -> int:
-    """Return the index just past the `]` closing the attribute at `start`.
-
-    Brackets are balanced so nested arrays such as `topics = ["plan"]` do not
-    terminate the attribute early. Returns -1 when the attribute is unclosed.
-    """
-
-    depth = 0
-    idx = start
-    length = len(source)
-    while idx < length:
-        ch = source[idx]
-        if ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-            if depth == 0:
-                return idx + 1
-        idx += 1
-    return -1
-
-
-def _extract_topics(attr: str) -> list[str]:
-    """Return the string literals listed in a `topics = [...]` attribute."""
-
-    match = TOPICS_ARRAY_RE.search(attr)
-    if not match:
-        return []
-    return [m.group("value") for m in STRING_LITERAL_RE.finditer(match.group("items"))]
 def _parse_struct_fields(body: str) -> list[tuple[str, str, int]]:
     """Return [(field_name, field_type, offset)] from a struct body.
 
@@ -257,50 +215,114 @@ def _parse_struct_fields(body: str) -> list[tuple[str, str, int]]:
     return fields
 
 
+_RAW_STRING_START_RE = re.compile(r"(?:b|c)?r#*\"")
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Replace Rust line and block comments with spaces, preserving newlines.
+
+    The returned string has the same length and newline positions as
+    *source*, so offsets and line-number reporting remain accurate. String
+    literals (including raw/byte strings) are left intact so comment markers
+    inside them are not mistaken for comments.
+    """
+    out = list(source)
+    i = 0
+    n = len(source)
+
+    def blank(start: int, end: int) -> None:
+        for j in range(start, end):
+            if source[j] != "\n":
+                out[j] = " "
+
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            start = i
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            blank(start, i)
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            start = i
+            i += 2
+            depth = 1
+            while i < n and depth:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            blank(start, i)
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        m = _RAW_STRING_START_RE.match(source, i)
+        if m and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            hashes = m.group(0).count("#")
+            i = m.end()
+            terminator = '"' + "#" * hashes
+            end = source.find(terminator, i)
+            i = n if end == -1 else end + len(terminator)
+            continue
+        if ch in "bc" and i + 1 < n and source[i + 1] == '"':
+            i += 2
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        i += 1
+    return "".join(out)
+
+
 def parse_rust_events(
     source: str, origin: str = "<source>"
 ) -> tuple[dict[str, EventSpec], list[str]]:
-    """Return ({event_key: EventSpec}, duplicate_errors) from a Rust file.
+    """Return ({event_name: EventSpec}, duplicate_errors) from a Rust file.
 
-    Events are keyed by their explicit topic discriminator (falling back to
-    the struct name when no `topics` are configured), so renaming the struct
-    does not break matching. Duplicate discriminator definitions are reported
-    with their source locations instead of being silently overwritten.
+    Duplicate discriminator definitions (the same event name declared more
+    than once) are reported with their source locations instead of being
+    silently overwritten.
     """
 
+    source = _strip_rust_comments(source)
     events: dict[str, EventSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
-    for attr_match in CONTRACT_EVENT_ATTR_RE.finditer(source):
-        attr_end = _find_attr_end(source, attr_match.start())
-        if attr_end == -1:
-            continue
-        attr = source[attr_match.start() : attr_end]
-        struct_match = STRUCT_AFTER_ATTR_RE.match(source, attr_end)
-        if not struct_match:
-            continue
+    for match in CONTRACT_EVENT_RE.finditer(source):
+        name = match.group("name")
+        body = match.group("body")
+        header = source[match.start() : match.start("body")]
+        line = _line_of(source, match.start())
 
-        struct_name = struct_match.group("name")
-        body = struct_match.group("body")
-        line = _line_of(source, attr_match.start())
-
-        fmt_match = DATA_FORMAT_RE.search(attr)
-        data_format = fmt_match.group("fmt") if fmt_match else "single-value"
-
-        explicit_topics = _extract_topics(attr)
-        key = explicit_topics[0] if explicit_topics else struct_name
-
-        if key in seen_at:
+        if name in seen_at:
             duplicates.append(
-                f"duplicate event definition `{key}` at {origin}:{line} "
-                f"(first defined at {origin}:{seen_at[key]})"
+                f"duplicate event definition `{name}` at {origin}:{line} "
+                f"(first defined at {origin}:{seen_at[name]})"
             )
             continue
-        seen_at[key] = line
+        seen_at[name] = line
 
-        spec = EventSpec(data_format=data_format)
-        for topic in explicit_topics:
-            spec.topics.append(f"discriminator: {topic}")
+        fmt_match = DATA_FORMAT_RE.search(header)
+        data_format = fmt_match.group("fmt") if fmt_match else "single-value"
 
         # Parse fields individually: only fields carrying their own `#[topic]`
         # annotation are indexed; everything else is event data.
@@ -354,6 +376,7 @@ def parse_rust_functions(
     reported with their source locations.
     """
 
+    source = _strip_rust_comments(source)
     functions: dict[str, FunctionSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
@@ -393,6 +416,7 @@ def extract_contractimpl_blocks(source: str) -> list[str]:
     Uses a brace-balanced scan so nested blocks inside methods do not end the
     impl block early.
     """
+    source = _strip_rust_comments(source)
     blocks: list[str] = []
     for match in re.finditer(r"#\[contractimpl[^\]]*\]\s*impl\b[^{]*\{", source):
         open_index = match.end() - 1
@@ -717,7 +741,7 @@ def _iter_grouped_rows(section: str):
 
 
 def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
-    """Return ({event_key: EventSpec}, duplicate_errors) from the docs.
+    """Return ({event_name: EventSpec}, duplicate_errors) from the docs.
 
     Supports per-event sections with topic/data rows and grouped `### Events`
     tables. Fenced code blocks are ignored. Section boundaries follow Markdown
@@ -972,16 +996,6 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
                 continue
             spec.params.append(f"{param}: {_normalise_type(row.group('ty'))}")
         functions[name] = spec
-
-    table_fns, table_dupes = _parse_function_tables(text)
-    for name, spec in table_fns.items():
-        if name in functions:
-            duplicates.append(
-                f"duplicate function `{name}` documented in both a section and a table"
-            )
-            continue
-        functions[name] = spec
-    duplicates.extend(table_dupes)
     return functions, duplicates
 
 
@@ -1019,24 +1033,19 @@ def _event_signature_matches(src: EventSpec, doc: EventSpec) -> bool:
 
 
 def compare(
-    source_events: dict[str, EventSpec],
-    doc_events: dict[str, EventSpec],
-    contract: str | None = None,
+    source_events: dict[str, EventSpec], doc_events: dict[str, EventSpec]
 ) -> list[str]:
-    """Compare source and documented events, matched by discriminator key."""
-
     errors: list[str] = []
-    prefix = f"{contract}: " if contract else ""
 
     for name in sorted(source_events):
         if name not in doc_events:
-            errors.append(f"{prefix}event `{name}` is emitted but not documented")
+            errors.append(f"event `{name}` is emitted but not documented")
             continue
         src = source_events[name]
         doc = doc_events[name]
         if not _event_signature_matches(src, doc):
             errors.append(
-                f"{prefix}event `{name}` payload mismatch:\n"
+                f"event `{name}` payload mismatch:\n"
                 f"    source: topics={src.topics} data={src.data} "
                 f"data_format={src.data_format}\n"
                 f"    docs:   topics={doc.topics} data={doc.data} "
@@ -1045,35 +1054,32 @@ def compare(
 
     for name in sorted(doc_events):
         if name not in source_events:
-            errors.append(f"{prefix}event `{name}` is documented but not emitted")
+            errors.append(f"event `{name}` is documented but not emitted")
 
     return errors
 
 
 def compare_functions(
-    source_fns: dict[str, FunctionSpec],
-    doc_fns: dict[str, FunctionSpec],
-    contract: str | None = None,
+    source_fns: dict[str, FunctionSpec], doc_fns: dict[str, FunctionSpec]
 ) -> list[str]:
     errors: list[str] = []
-    prefix = f"{contract}: " if contract else ""
 
     for name in sorted(source_fns):
         if name not in doc_fns:
-            errors.append(f"{prefix}function `{name}` is exported but not documented")
+            errors.append(f"function `{name}` is exported but not documented")
             continue
         src = source_fns[name]
         doc = doc_fns[name]
         if src.signature() != doc.signature():
             errors.append(
-                f"{prefix}function `{name}` signature mismatch:\n"
+                f"function `{name}` signature mismatch:\n"
                 f"    source: params={src.params} returns={src.returns}\n"
                 f"    docs:   params={doc.params} returns={doc.returns}"
             )
 
     for name in sorted(doc_fns):
         if name not in source_fns:
-            errors.append(f"{prefix}function `{name}` is documented but not exported")
+            errors.append(f"function `{name}` is documented but not exported")
 
     return errors
 
@@ -1135,7 +1141,7 @@ def main() -> int:
     total_events = len(source_events)
     total_fns = len(source_fns)
     print(
-        f"ok: {total_events} events and {total_fns} functions match "
+        f"ok: {len(source_events)} events and {len(source_fns)} functions match "
         f"docs/CONTRACTS.md"
     )
     return 0

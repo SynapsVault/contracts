@@ -113,11 +113,9 @@ pub fn is_valid_ttl_policy(threshold: u32, target: u32) -> bool {
 /// Converts a lease duration in seconds to a TTL bump in days, rounding any
 /// fractional day up so the full duration is preserved.
 ///
-/// Uses ceiling division with overflow-safe arithmetic: the `+ DAY - 1`
-/// numerator is computed with `saturating_add`, so very large `duration_secs`
-/// values saturate instead of panicking or wrapping.
+/// Uses `div_ceil`, so values near `u64::MAX` round up without overflowing.
 pub fn lease_ttl_bump(duration_secs: u64) -> u64 {
-    duration_secs.saturating_add(DAY - 1) / DAY
+    duration_secs.div_ceil(DAY)
 }
 
 #[cfg(test)]
@@ -201,10 +199,15 @@ mod tests {
     }
 
     #[test]
-    fn lease_ttl_bump_saturates_on_overflow() {
-        // `u64::MAX + (DAY - 1)` would overflow; saturating add keeps it safe.
-        let expected = u64::MAX / DAY;
-        assert_eq!(lease_ttl_bump(u64::MAX), expected);
-        assert_eq!(lease_ttl_bump(u64::MAX - DAY), expected);
+    fn lease_ttl_bump_rounds_up_near_u64_max() {
+        assert_ne!(u64::MAX % DAY, 0);
+        assert_eq!(lease_ttl_bump(u64::MAX), u64::MAX / DAY + 1);
+
+        let exact_multiple = (u64::MAX / DAY) * DAY;
+        assert_eq!(exact_multiple % DAY, 0);
+        assert_eq!(lease_ttl_bump(exact_multiple), exact_multiple / DAY);
+
+        let just_over_multiple = exact_multiple - DAY + 1;
+        assert_eq!(lease_ttl_bump(just_over_multiple), exact_multiple / DAY,);
     }
 }

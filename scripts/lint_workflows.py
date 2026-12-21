@@ -52,12 +52,17 @@ def _lint_file(path: Path) -> list[str]:
     if not isinstance(doc, dict):
         return [f"{path.name}: top-level value is not a mapping"]
 
+    if "jobs" not in doc:
+        errors.append(f"{path.name}: missing `jobs` mapping")
+        return errors
+
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict):
-        # A file with no jobs section is valid (e.g. reusable actions), but
-        # an explicitly empty or malformed one is not.
-        if jobs is not None:
-            errors.append(f"{path.name}: `jobs` is not a mapping")
+        errors.append(f"{path.name}: `jobs` is not a mapping")
+        return errors
+
+    if not jobs:
+        errors.append(f"{path.name}: `jobs` mapping is empty")
         return errors
 
     for job_id, job in jobs.items():
