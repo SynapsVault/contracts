@@ -210,6 +210,11 @@ signature and fail with `NotInitialised` before `init`.
   uploaded) via `update_current_contract`. The new code runs from the next
   invocation onwards; the rest of the `upgrade` call still runs the old code.
 - Emits `("upgrade",)` with the new WASM hash.
+- On `access-lease` and `subscription`, extends the contract **instance** TTL
+  as part of the `require_admin` guard (`env.storage().instance().extend_ttl(...)`).
+  On `vault-registry`, `require_admin` does not call `extend_ttl`, so `upgrade`
+  leaves the instance TTL unchanged (the instance TTL is extended when
+  `migrate()` runs).
 
 **What `upgrade` preserves**
 
@@ -217,7 +222,11 @@ signature and fail with `NotInitialised` before `init`.
 - All storage — instance, persistent and temporary — exactly as it was. That
   includes the admin, every resource, lease, plan and subscription, and the
   stored version string.
-- Entry TTLs. `upgrade` does not extend the TTL of persistent entries.
+- Persistent record TTLs. `upgrade` does not extend the TTL of any persistent
+  entries in any of the three contracts (resources, indexes, pending owners,
+  leases, plans, or subscriptions). Only the contract instance TTL is extended
+  during `upgrade` on `access-lease` and `subscription`; `vault-registry`
+  leaves both persistent and instance TTLs unchanged during `upgrade`.
 
 **What `upgrade` does *not* do**
 
@@ -426,11 +435,18 @@ Round-trip examples:
 | `get_owner(id)` | — | `Address` | `NotFound` |
 | `count()` | — | `u32` | — |
 | `version()` | — | `String` (compiled version) | — |
-| `get_version()` | — | `String` (version stored at `init`) | — |
+| `get_version()` | — | `String` (stored version from `init` / last `migrate`, or compiled version if unset) | — |
 | `is_compatible(version)` | — | `bool` — major.minor matches | — |
 
 The registry itself works without `init`; the admin is only needed for `upgrade`
 and `migrate`. See [Upgrades and migration](#upgrades-and-migration).
+
+**`get_version()` fallback and initialisation:** `get_version()` reads the
+`Version` slot written by `init` and updated by the last `migrate()`. If the
+slot has never been populated (for example before `init`), it falls back to
+returning the compiled crate version. Consequently, a non-empty `get_version()`
+result does **not** prove the contract has been initialised; check `admin()`
+(which returns `NotInitialised` before `init`) to test initialisation state.
 
 ### Ownership transfer (two-step)
 
