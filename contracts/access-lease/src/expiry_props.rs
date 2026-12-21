@@ -117,7 +117,8 @@ proptest! {
         let client = AccessLeaseClient::new(&env, &id);
         let lease = client.grant_lease(&rid, &buyer, &duration);
         let remaining = lease.expires_at.saturating_sub(now);
-        let ttl = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&DataKey::Lease(rid.clone(), buyer.clone())));
+        let key = DataKey::Lease(rid.clone(), buyer.clone());
+        let ttl = env.as_contract(&id, || env.storage().persistent().get_ttl(&key));
         prop_assert!(ttl >= remaining, "ttl {} shorter than lease remaining {}", ttl, remaining);
     }
 
